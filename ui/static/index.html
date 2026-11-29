@@ -467,11 +467,18 @@
               <label>Comment <span class="muted">(optional)</span> <input name="comment" autocomplete="off"></label>
             </div>
             <div class="radios inline">
-              <label><input type="radio" name="how" value="generate" checked> Generate new ed25519 key</label>
-              <label><input type="radio" name="how" value="import"> Import existing private key</label>
+              <label data-edit-only hidden><input type="radio" name="how" value="keep"> Keep this key</label>
+              <label><input type="radio" name="how" value="generate" checked> Generate a new key</label>
+              <label><input type="radio" name="how" value="import"> Import a private key</label>
+              <label>Type <select name="type">
+                <option value="ed25519">ed25519</option>
+                <option value="ecdsa">ECDSA P-521</option>
+                <option value="rsa">RSA 4096</option>
+              </select></label>
             </div>
             <textarea name="private_key" rows="6" spellcheck="false" hidden placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
-            <div class="row"><button class="btn primary" type="submit">Add</button>
+            <p class="hint" id="ssh-replace-hint" hidden>The new key replaces this one in every workspace it's assigned to, at once. Anything that trusts the old public key (deploy keys, <code>authorized_keys</code>) needs the new one.</p>
+            <div class="row"><button class="btn primary" type="submit" data-submit>Add</button>
               <button class="btn ghost" type="button" data-cancel>Cancel</button></div>
             <p class="form-msg" role="status"></p>
           </form>
@@ -520,7 +527,8 @@
               <textarea name="asc_p8" rows="5" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY----- … (or pick the file above)"></textarea>
             </div>
             <label id="tok-secret"><span id="tok-secret-label">Token</span> <input name="secret" type="password" required autocomplete="off"></label>
-            <div class="row"><button class="btn primary" type="submit">Add</button>
+            <p class="hint" id="tok-edit-hint" hidden>The stored value is never shown. Leave it blank to keep it, or enter a new one to replace it. Workspaces that have this token get the change in their proxies at once, and in Claude when it next starts.</p>
+            <div class="row"><button class="btn primary" type="submit" data-submit>Add</button>
               <button class="btn ghost" type="button" data-cancel>Cancel</button></div>
             <p class="form-msg" role="status"></p>
           </form>

@@ -1199,7 +1199,7 @@ async def pool_listing() -> dict:
         tid = p.name.removesuffix(".json")
         if (meta := token_meta(tid)) and (TOKEN_POOL / tid).is_file():
             tokens.append({"id": tid, **{k: meta[k] for k in ("service", "upstream", "env_var", "label")},
-                           "sent_as": sent_as(meta),
+                           "sent_as": sent_as(meta), "settings": {k: meta[k] for k in TOKEN_SETTINGS if k in meta},
                            "workspaces": [n for n, pol in policies.items() if tid in pol["tokens"]]})
     signing = [{**{k: v for k, v in m.items() if k != "profiles"},
                 "profiles": [{k: v for k, v in x.items() if k not in ("entitlements", "certs")} for x in m["profiles"]],
@@ -1225,19 +1225,59 @@ def sent_as(meta: dict) -> str:
     return f"{meta['inject_header']}: {meta['credential_format']}"
 
 
+SSH_GEN_TYPES = {"ed25519": ["-t", "ed25519"], "ecdsa": ["-t", "ecdsa", "-b", "521"], "rsa": ["-t", "rsa", "-b", "4096"]}
+
+
+def check_ssh_comment(c: str) -> str:
+    if not re.fullmatch(r"[\w.@:+=-][\w .@:+=-]{0,99}", c):
+        raise ValueError("Comment: letters, digits, spaces and . @ : + = - only")
+    return c
+
+
 async def add_ssh_key(body: dict) -> dict:
     kid = str(body.get("id", "")).strip()
     if not ITEM_RE.match(kid):
         raise ValueError("Key name: lowercase letters, digits and dashes, max 40")
     if (SSH_POOL / kid).exists():
         raise ValueError(f"Key '{kid}' already exists")
-    comment = str(body.get("comment") or f"agent-sandboxes:{kid}@{socket.gethostname()}").strip()
-    if not re.fullmatch(r"[\w.@:+=-][\w .@:+=-]{0,99}", comment):
-        raise ValueError("Comment: letters, digits, spaces and . @ : + = - only")
+    comment = check_ssh_comment(str(body.get("comment") or f"agent-sandboxes:{kid}@{socket.gethostname()}").strip())
+    await install_ssh_key(kid, body, comment)
+    return await ssh_key_info(kid)
+
+
+async def edit_ssh_key(kid: str, body: dict) -> dict:
+    """Its comment, and/or a new key under the same name (generated, of any
+    type, or imported): the workspaces it's assigned to get the new one at once.
+    The private key is never sent back."""
+    old = (SSH_POOL / f"{kid}.pub").read_text().split()
+    comment = check_ssh_comment(str(body.get("comment") or " ".join(old[2:]) or kid).strip())
+    if body.get("generate") or body.get("private_key"):
+        await install_ssh_key(kid, body, comment)
+    elif comment != " ".join(old[2:]):
+        rc, _, err = await run("ssh-keygen", "-q", "-c", "-P", "", "-C", comment, "-f", str(SSH_POOL / kid))
+        if rc != 0 and "comment" not in err.lower():      # PEM keys have no comment of their own
+            raise ValueError(f"ssh-keygen failed: {err.strip()}")
+        tmp = SSH_POOL / f".{kid}.pub.tmp"
+        tmp.write_text(" ".join(old[:2] + [comment]) + "\n")
+        os.chown(tmp, -1, USER_GID)
+        os.replace(tmp, SSH_POOL / f"{kid}.pub")
+    for ws in all_ws():
+        if kid in load_policy(ws["WS_NAME"])["ssh_keys"]:
+            if not is_archived(ws):     # reload: the agent lists keys with the comment they came with
+                await ssh_add(ws["WS_NAME"], "-d", str(SSH_POOL / f"{kid}.pub"))
+            await sync_agent(ws["WS_NAME"])
+    return await ssh_key_info(kid)
+
+
+async def install_ssh_key(kid: str, body: dict, comment: str):
+    """Generate or import a key into the pool as <kid> (replacing one there)."""
     tmp = SSH_POOL / f".new-{kid}-{secrets.token_hex(4)}"
     try:
         if body.get("generate"):
-            rc, _, err = await run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(tmp))
+            kind = SSH_GEN_TYPES.get(str(body.get("type") or "ed25519"))
+            if not kind:
+                raise ValueError("Key type: ed25519, ecdsa or rsa")
+            rc, _, err = await run("ssh-keygen", "-q", *kind, "-N", "", "-C", comment, "-f", str(tmp))
             if rc != 0:
                 raise ValueError(f"ssh-keygen failed: {err.strip()}")
         else:
@@ -1262,7 +1302,6 @@ async def add_ssh_key(body: dict) -> dict:
     finally:
         for p in (tmp, Path(f"{tmp}.pub")):
             p.unlink(missing_ok=True)
-    return await ssh_key_info(kid)
 
 
 def add_token(body: dict) -> dict:
@@ -1271,7 +1310,49 @@ def add_token(body: dict) -> dict:
         raise ValueError("Token name: lowercase letters, digits and dashes, max 40")
     if (TOKEN_POOL / f"{tid}.json").exists():
         raise ValueError(f"Token '{tid}' already exists")
-    secret = str(body.get("secret", "")).strip()
+    meta, secret = token_from_body(body, str(body.get("secret", "")).strip())
+    private_write(TOKEN_POOL / tid, secret)
+    private_write(TOKEN_POOL / f"{tid}.json", json.dumps(meta, indent=2) + "\n")
+    return {"id": tid, **meta}
+
+
+# What a token's listing may show of its settings (never the value)
+TOKEN_SETTINGS = ("inject_mode", "inject_header", "credential_format", "query_param_name", "path_pattern",
+                  "key_id", "issuer_id", "preset")
+
+
+async def edit_token(tid: str, body: dict) -> dict:
+    """New settings (service, how it's sent, env var, ...) and, only if one is
+    given, a new value. Checked against every workspace it's assigned to
+    (env var clashes); their proxies take it at once, Claude on its next start."""
+    old_meta = (TOKEN_POOL / f"{tid}.json").read_text()
+    old_secret = (TOKEN_POOL / tid).read_text()
+    new = str(body.get("secret", "")).strip()
+    meta, secret = token_from_body(body, new or old_secret.strip())
+    private_write(TOKEN_POOL / tid, secret)
+    private_write(TOKEN_POOL / f"{tid}.json", json.dumps(meta, indent=2) + "\n")
+    users = [ws for ws in all_ws() if tid in load_policy(ws["WS_NAME"])["tokens"]]
+    try:
+        for ws in users:
+            validate_policy(load_policy(ws["WS_NAME"]))
+    except ValueError as e:
+        private_write(TOKEN_POOL / tid, old_secret)
+        private_write(TOKEN_POOL / f"{tid}.json", old_meta)
+        raise ValueError(f"{e} (in workspace '{ws['WS_NAME']}'); nothing was changed") from None
+    notes, restart = [], []
+    for ws in users:
+        name = ws["WS_NAME"]
+        if is_microvm(ws) or container_filtered(name):
+            write_container_files(ws)
+            notes += await sync_proxies(name, restart=True)
+        rc, out, _ = await run(*TMUX, "list-panes", "-t", f"cl-{name}", "-F", "#{pane_dead}")
+        if rc == 0 and "0" in out.split():
+            restart.append(name)
+    return {"id": tid, **meta, "restart": restart, "notes": notes}
+
+
+def token_from_body(body: dict, secret: str) -> tuple[dict, str]:
+    """A token's metadata from the add / edit form, checked; and its value as stored."""
     service = str(body.get("service", ""))
     if service == "appstoreconnect":
         a = body.get("asc", {}) or {}
@@ -1289,9 +1370,7 @@ def add_token(body: dict) -> dict:
         meta["label"] = f"App Store Connect, {ASC_PRESETS[preset]['label'].split(':')[0]} (key {key_id})"
         if rules := ASC_PRESETS[preset]["rules"]:
             meta["endpoint_rules"] = [{"method": m, "path": p} for m, p in rules]
-        private_write(TOKEN_POOL / tid, secret)
-        private_write(TOKEN_POOL / f"{tid}.json", json.dumps(meta, indent=2) + "\n")
-        return {"id": tid, **meta}
+        return meta, secret
     if not secret or len(secret) > 8192 or any(c in secret for c in "\r\n\0"):
         raise ValueError("Paste the token (single line)")
     c = body.get("custom", {}) or {}
@@ -1304,9 +1383,7 @@ def add_token(body: dict) -> dict:
         if not PLAIN_VALUE_RE.match(secret):
             raise ValueError("Value: up to 2048 characters, no spaces, quotes, $ or \\")
         meta = {"service": "plain", "label": note or "Plain value", "upstream": "", "env_var": env}
-        private_write(TOKEN_POOL / tid, secret)
-        private_write(TOKEN_POOL / f"{tid}.json", json.dumps(meta, indent=2) + "\n")
-        return {"id": tid, **meta}
+        return meta, secret
     if service in TOKEN_SERVICES:
         meta = {"service": service, **TOKEN_SERVICES[service]}
     elif service == "custom":
@@ -1325,9 +1402,7 @@ def add_token(body: dict) -> dict:
                 "env_var": env, **custom_injection(c, secret)}
     else:
         raise ValueError("Unknown service")
-    private_write(TOKEN_POOL / tid, secret)
-    private_write(TOKEN_POOL / f"{tid}.json", json.dumps(meta, indent=2) + "\n")
-    return {"id": tid, **meta}
+    return meta, secret
 
 
 def check_env_name(v) -> str:
@@ -1899,6 +1974,10 @@ async def pool_api(req: Request, parts: list[str], w):
             if parts[2:] == [] and m == "DELETE":
                 await remove_pool_item(kind, iid)
                 return await send_json(w, {"ok": True})
+            if parts[2:] == [] and m == "PUT" and kind == "token":
+                return await send_json(w, await edit_token(iid, body))
+            if parts[2:] == [] and m == "PUT" and kind == "ssh":
+                return await send_json(w, await edit_ssh_key(iid, body))
             if parts[2:] == ["workspaces"] and m == "PUT":
                 await assign(kind, iid, body.get("workspaces", []))
                 return await send_json(w, {"ok": True})

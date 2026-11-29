@@ -251,7 +251,9 @@ textarea:focus, select:focus { outline: 2px solid var(--accent); outline-offset:
 .card h3 { margin: 14px 0 6px; font-size: 13px; color: var(--muted); font-weight: 600; }
 .three { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .three label, #mon-form .card > label:not(.check) { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; font-weight: 550; }
-#mon-form .radios label { display: flex; gap: 8px; align-items: baseline; font-size: 13px; cursor: pointer; }
+#mon-form .radios label, #add-ssh .radios label { display: flex; flex-direction: row; gap: 8px; align-items: baseline; font-size: 13px; cursor: pointer; }
+#add-ssh .radios label:has(select) { align-items: center; cursor: default; }
+#add-ssh .radios select { width: auto; }
 .mon-status { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
 .linkish { all: unset; cursor: pointer; color: var(--accent); text-decoration: underline; }
 .linkish:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

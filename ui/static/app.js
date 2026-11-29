@@ -1503,6 +1503,11 @@ function renderMatrix(table, kind, items, describe) {
       return el("td", { className: "ws-col" }, cb);
     });
     const actions = el("td", { className: "acts" });
+    if (kind === "ssh" || kind === "tokens") {
+      const edit = el("button", { className: "btn ghost", type: "button", textContent: "Edit" });
+      edit.addEventListener("click", () => (kind === "ssh" ? editSsh(it) : editToken(it)));
+      actions.append(edit);
+    }
     if (kind === "ssh") {
       const copy = el("button", { className: "btn ghost", type: "button", textContent: "Copy public key" });
       copy.addEventListener("click", async () => {
@@ -1588,21 +1593,79 @@ async function loadPool() {
   }
 }
 
-$$("[data-add]").forEach((b) => b.addEventListener("click", () => {
-  const f = $(`#add-${b.dataset.add}`);
+// The add forms double as edit forms: the name is fixed, and a token's value
+// (never sent to the page) is kept unless a new one is typed
+const poolEditing = { ssh: null, tokens: null };
+
+function setPoolMode(kind, item) {
+  const f = $(`#add-${kind}`);
+  f.reset();
+  poolEditing[kind] = item ? item.id : null;
+  f.elements.id.readOnly = !!item;
+  $("[data-submit]", f).textContent = item ? "Save" : "Add";
+  $(".form-msg", f).textContent = "";
+  if (kind === "ssh") {
+    $$("[data-edit-only]", f).forEach((x) => (x.hidden = !item));
+    f.elements.how.value = item ? "keep" : "generate";
+    sshHowChanged();
+  } else {
+    $("#tok-edit-hint").hidden = !item;
+    tokServiceChanged();
+  }
+}
+function openPoolForm(kind, item) {
+  setPoolMode(kind, item);
+  const f = $(`#add-${kind}`);
   f.hidden = false;
-  f.elements.id.focus();
-}));
+  f.scrollIntoView({ block: "nearest" });
+  (item ? f.querySelector("select, input:not([readonly])") : f.elements.id).focus();
+  return f.elements;
+}
+function editSsh(k) {
+  const f = openPoolForm("ssh", k);
+  f.id.value = k.id;
+  f.comment.value = k.comment;
+}
+function editToken(t) {
+  const f = openPoolForm("tokens", t);
+  const st = t.settings || {};
+  f.id.value = t.id;
+  f.service.value = t.service;
+  if (t.service === "custom") {
+    f.upstream.value = t.upstream;
+    f.env_var.value = t.env_var;
+    f.mode.value = st.inject_mode || "header";
+    f.header.value = st.inject_header || "";
+    f.format.value = st.credential_format || "";
+    f.param.value = st.query_param_name || "";
+    f.path.value = st.path_pattern || "";
+  } else if (t.service === "plain") {
+    f.plain_env.value = t.env_var;
+    f.plain_note.value = t.label === "Plain value" ? "" : t.label;
+  } else if (t.service === "appstoreconnect") {
+    f.asc_key_id.value = st.key_id || "";
+    f.asc_issuer_id.value = st.issuer_id || "";
+    f.asc_preset.value = st.preset || "testflight";
+  }
+  tokServiceChanged();
+}
+
+$$("[data-add]").forEach((b) => b.addEventListener("click", () => openPoolForm(b.dataset.add, null)));
 $$(".add-form [data-cancel]").forEach((b) => b.addEventListener("click", () => {
   const f = b.closest("form");
-  f.reset();
+  if (f.id === "add-ssh") setPoolMode("ssh", null);
+  else if (f.id === "add-tokens") setPoolMode("tokens", null);
+  else f.reset();
   f.hidden = true;
   $(".form-msg", f).textContent = "";
-  tokServiceChanged();
 }));
-$("#add-ssh").addEventListener("change", (ev) => {
-  if (ev.target.name === "how") ev.currentTarget.elements.private_key.hidden = ev.target.value !== "import";
-});
+function sshHowChanged() {
+  const f = $("#add-ssh").elements, how = f.how.value;
+  f.private_key.hidden = how !== "import";
+  f.type.closest("label").hidden = how !== "generate";
+  $("#ssh-replace-hint").hidden = !poolEditing.ssh || how === "keep";
+}
+$("#add-ssh").addEventListener("change", (ev) => { if (ev.target.name === "how") sshHowChanged(); });
 // nono's route for a pool token; http:// APIs can only be reached through it
 const baseUrlVar = (id) => `POOL_${id.replace(/-/g, "_").toUpperCase()}_BASE_URL`;
 
@@ -1612,7 +1675,7 @@ function tokServiceChanged() {
   $("#tok-plain").hidden = v !== "plain";
   $("#tok-asc").hidden = !asc;
   $("#tok-secret").hidden = asc;
-  $("#add-tokens").elements.secret.required = !asc;
+  $("#add-tokens").elements.secret.required = !asc && !poolEditing.tokens;
   tokModeChanged();
 }
 function tokModeChanged() {
@@ -1622,7 +1685,9 @@ function tokModeChanged() {
   const plain = $("#tok-service").value === "plain";
   $("#tok-secret-label").textContent = basic ? "Value (username:password)" : plain ? "Value" : "Token";
   $("#add-tokens").elements.secret.type = plain ? "text" : "password";
-  $("#add-tokens").elements.secret.placeholder = basic ? "client_id:client_secret" : "";
+  $("#add-tokens").elements.secret.placeholder = poolEditing.tokens ? "(unchanged)" : basic ? "client_id:client_secret" : "";
+  $("#add-tokens").elements.asc_p8.placeholder = poolEditing.tokens ? "(unchanged: pick a new .p8 to replace it)"
+    : "-----BEGIN PRIVATE KEY----- … (or pick the file above)";
 }
 $("#tok-mode").addEventListener("change", tokModeChanged);
 $("#tok-service").addEventListener("change", tokServiceChanged);
@@ -1631,18 +1696,21 @@ $("#add-tokens").elements.asc_file.addEventListener("change", async (ev) => {
   if (file) $("#add-tokens").elements.asc_p8.value = await file.text();
 });
 
-async function submitAdd(form, path, body) {
+async function submitAdd(form, path, body, editing = null) {
   const out = $(".form-msg", form);
   out.classList.remove("err");
-  out.textContent = "Adding…";
+  out.textContent = editing ? "Saving…" : "Adding…";
   try {
-    const res = await api("POST", path, body);
-    form.reset();
+    const res = await api(editing ? "PUT" : "POST", editing ? `${path}/${encodeURIComponent(editing)}` : path, body);
+    if (form.id === "add-ssh") setPoolMode("ssh", null);
+    else if (form.id === "add-tokens") setPoolMode("tokens", null);
+    else form.reset();
     form.hidden = true;
     out.textContent = "";
-    tokServiceChanged();
-    form.elements.private_key && (form.elements.private_key.hidden = true);
-    poolMsg(res.public ? `Added ${res.id}. Public key: ${res.public}` : `Added ${res.id}.`);
+    const verb = editing ? "Saved" : "Added";
+    const after = (res.restart || []).length ? ` Restart Claude in ${res.restart.join(", ")} to apply.` : "";
+    poolMsg((res.public ? `${verb} ${res.id}. Public key: ${res.public}` : `${verb} ${res.id}.`) + after
+      + ((res.notes || []).length ? ` ${res.notes.join(" ")}` : ""));
     loadPool();
   } catch (e) {
     out.textContent = e.message;
@@ -1652,9 +1720,9 @@ async function submitAdd(form, path, body) {
 $("#add-ssh").addEventListener("submit", (ev) => {
   ev.preventDefault();
   const f = ev.currentTarget.elements;
-  const generate = f.how.value === "generate";
+  const generate = f.how.value === "generate", imp = f.how.value === "import";
   submitAdd(ev.currentTarget, "pool/ssh", { id: f.id.value.trim(), comment: f.comment.value.trim() || undefined,
-    generate, private_key: generate ? undefined : f.private_key.value });
+    generate, type: generate ? f.type.value : undefined, private_key: imp ? f.private_key.value : undefined }, poolEditing.ssh);
 });
 $("#add-signing").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -1673,7 +1741,8 @@ $("#add-tokens").addEventListener("submit", (ev) => {
     plain: service === "plain" ? { env_var: f.plain_env.value.trim(), note: f.plain_note.value.trim() } : undefined,
     asc: asc ? { key_id: f.asc_key_id.value.trim(), issuer_id: f.asc_issuer_id.value.trim(), preset: f.asc_preset.value } : undefined,
     custom: service === "custom" ? { upstream: f.upstream.value.trim(), env_var: f.env_var.value.trim(), mode: f.mode.value,
-      header: f.header.value.trim(), format: f.format.value.trim(), param: f.param.value.trim(), path: f.path.value.trim() } : undefined });
+      header: f.header.value.trim(), format: f.format.value.trim(), param: f.param.value.trim(), path: f.path.value.trim() } : undefined },
+    poolEditing.tokens);
 });
 
 // ------------------------------------------------------------------ SSH access keys (shared widget)

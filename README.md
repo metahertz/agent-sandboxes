@@ -351,6 +351,23 @@ runs in a VM of its own, as `dev` with passwordless sudo and Docker, in `/projec
   Inside the sandbox, `git` uses the keys via `GIT_SSH_COMMAND`;
   SSH hosts must be on the allowlist (add e.g. `git.example.com` under *Also allow*).
   Network, token and limit changes need a Claude restart; the header says when.
+- **Editing** (*Edit* on a row): stored values are never sent to the page.
+  - **A token:** change its service, how it's sent (header and format, query parameter,
+    URL path, Basic auth), its upstream URL, its env var, or a plain value's note or an
+    App Store Connect key's IDs and access.
+    - **Its value:** leave it blank to keep the stored one, or type a new one to replace
+      it.
+    - **Checks:** a change that would clash with another token's env var in a workspace
+      that has both is refused, and nothing is saved.
+    - **When it applies:** container proxies and VM proxies take the change at once;
+      Claude takes it on its next start.
+  - **An SSH key:** change its comment, or replace the key under the same name and
+    assignments. A replacement is generated (ed25519, ECDSA P-521 or RSA 4096) or
+    imported.
+    - **Workspace agents** take the new key at once.
+    - **The old public key** stops working wherever it was trusted (deploy keys,
+      `authorized_keys`).
+    - **Adding a key** offers the same key types.
 - **Not just bearer tokens.** A custom token (*Custom API, client ID or other value…*) is
   *sent as* a header of any name and format (`X-Client-Id: {}`), a query parameter
   (`?client_id=`), part of the URL path (`/bot{}/`), or HTTP Basic auth (store
