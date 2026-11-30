@@ -1449,7 +1449,7 @@ async function loadAccess() {
   $("#acc-msg").classList.remove("err");
   $("#acc-port").textContent = `(127.0.0.1:${w.port})`;
   try {
-    const [{ policy }, pool] = await Promise.all([api("GET", wsPath(w.name, "/policy")), api("GET", "pool")]);
+    const [{ policy, chatShares }, pool] = await Promise.all([api("GET", wsPath(w.name, "/policy")), api("GET", "pool")]);
     if (current()?.name !== w.name) return;
     const ssh = $("#acc-ssh");
     ssh.replaceChildren(...pool.ssh.map((k) =>
@@ -1490,6 +1490,10 @@ async function loadAccess() {
     form.elements.hermes_model.value = policy.hermes?.model || "";
     form.elements.hermes_base_url.value = policy.hermes?.base_url || "";
     for (const p of ["telegram", "discord", "slack"]) form.elements[`users_${p}`].value = policy.hermes?.allowed_users?.[p] || "";
+    const guests = chatShares || [];
+    $("#h-chat-guests").hidden = !guests.length;
+    $("#h-chat-guests").textContent = guests.length ? "Also allowed, by shares (Share tab): "
+      + guests.map((c) => `${c.platform} ${c.user} (${c.label}, ${fmtLeft(c.expires)})`).join("; ") + "." : "";
     for (const n of ["hermes_new_id", "hermes_new_url", "hermes_new_key"]) form.elements[n].value = "";
     hermesLlmChanged();
     form.elements.vm_browser.checked = !!policy.vm_browser;
@@ -3058,11 +3062,18 @@ async function loadShares() {
   try {
     const r = await api("GET", wsPath(w.name, "/shares"));
     if (current()?.name !== w.name) return;
+    shareInfo = r;
     $("#sh-off").hidden = r.enabled;
-    $("#sh-form button[type=submit]").disabled = !r.enabled;
     $("#sh-desktop-wrap").hidden = !r.desktop;
+    const plat = $("#sh-form").chat_platform;
+    if (plat.dataset.for !== r.chat.join()) {
+      plat.dataset.for = r.chat.join();
+      plat.replaceChildren(...r.chat.map((p) => el("option", { value: p, textContent: p[0].toUpperCase() + p.slice(1) })));
+    }
+    shFormChanged();
     $("#sh-list").replaceChildren(...r.shares.map((x) => {
-      const scope = [x.terminal === "drive" ? "types" : "watches", x.files !== "none" ? `files: ${x.files}` : "", x.desktop ? "desktop" : ""].filter(Boolean).join(" · ");
+      const scope = [!x.link ? "" : x.terminal === "drive" ? "types" : "watches", x.files !== "none" ? `files: ${x.files}` : "",
+        x.desktop ? "desktop" : "", x.chat ? `chats on ${x.chat.platform} as ${x.chat.user}` : ""].filter(Boolean).join(" · ");
       const status = x.revoked ? "revoked" : x.active ? fmtLeft(x.expires) : "expired";
       const info = el("div", {}, el("strong", { textContent: x.label }), " ",
         el("span", { className: "muted", textContent: `${scope} · ${status}${x.connected ? ` · connected now (${x.connected})` : ""}` }));
@@ -3070,31 +3081,45 @@ async function loadShares() {
       if (x.active) {
         const btns = el("div", { className: "row" });
         const again = el("button", { className: "btn", type: "button", textContent: "New link" });
+        again.hidden = !x.link;
         again.title = "Replace the link (the old one stops working, and the guest is disconnected)";
         again.addEventListener("click", async () => {
           try { showLink(await api("POST", `shares/${x.id}/link`)); loadShares(); } catch (e) { shMsg(e.message, true); }
         });
         const rev = el("button", { className: "btn danger ghost", type: "button", textContent: "Revoke" });
         rev.addEventListener("click", async () => {
-          try { await api("DELETE", `shares/${x.id}`); shMsg(`Revoked ${x.label}'s link.`); loadShares(); refresh(); } catch (e) { shMsg(e.message, true); }
+          try { await api("DELETE", `shares/${x.id}`); shMsg(`Revoked ${x.label}'s share.`); loadShares(); refresh(); } catch (e) { shMsg(e.message, true); }
         });
         btns.append(again, rev);
         row.append(btns);
       }
       return row;
     }));
-    if (!r.shares.length) $("#sh-list").append(el("p", { className: "muted", textContent: "No links yet." }));
+    if (!r.shares.length) $("#sh-list").append(el("p", { className: "muted", textContent: "No shares yet." }));
   } catch (e) { shMsg(e.message, true); }
 }
 
+let shareInfo = null;      // the Share tab's last GET: relay on?, chat platforms
+
 function shFormChanged() {
   const f = $("#sh-form");
-  const drive = f.terminal.value === "drive";
+  const hermes = current()?.agent === "hermes", chats = shareInfo?.chat || [];
+  if (!hermes) { f.link.checked = true; f.chat.checked = false; }
+  const link = f.link.checked, chat = f.chat.checked && chats.length > 0;
+  $("#sh-link-opts").hidden = !link;
+  $("#sh-chat-opts").hidden = !f.chat.checked || !chats.length;
+  $("#sh-chat-none").hidden = !f.chat.checked || chats.length > 0;
+  $("#sh-chat-warn").hidden = !chat;
+  const drive = link && f.terminal.value === "drive";
   f.desktop.disabled = !drive;
   if (!drive) f.desktop.checked = false;
+  $("#sh-desktop-wrap").hidden = !link || !shareInfo?.desktop;
   $("#sh-drive-warn").hidden = !drive;
+  $("#sh-submit").textContent = link ? "Create link" : "Share";
+  // a link needs the relay; chat alone doesn't
+  $("#sh-submit").disabled = link ? !shareInfo?.enabled : !chat;
 }
-$("#sh-form").terminal.addEventListener("change", shFormChanged);
+$("#sh-form").addEventListener("change", shFormChanged);
 
 $("#sh-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -3102,10 +3127,13 @@ $("#sh-form").addEventListener("submit", async (ev) => {
   const f = ev.target;
   if (!w) return;
   try {
+    const chat = f.chat.checked ? { platform: f.chat_platform.value, user: f.chat_user.value.trim() } : undefined;
     const r = await api("POST", wsPath(w.name, "/shares"), { label: f.label.value.trim(), terminal: f.terminal.value,
-      files: f.files.value, desktop: f.desktop.checked, expires: f.expires.value });
-    showLink(r);
-    shMsg("");
+      files: f.files.value, desktop: f.desktop.checked, expires: f.expires.value, link: f.link.checked, chat });
+    if (r.link) showLink(r);
+    shMsg(chat ? `${r.share.label} may chat with the agent on ${chat.platform} (as ${chat.user}) until the share ends; `
+      + "a running gateway restarts to let them in." : "");
+    f.chat_user.value = "";
     f.label.value = "";
     loadShares();
   } catch (e) { shMsg(e.message, true); }

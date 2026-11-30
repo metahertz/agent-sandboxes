@@ -328,6 +328,7 @@
               <label>Discord <input name="users_discord" placeholder="123456789012345678" autocomplete="off" spellcheck="false"></label>
               <label>Slack <input name="users_slack" placeholder="U0123ABCD" autocomplete="off" spellcheck="false"></label>
             </div>
+            <p class="hint" id="h-chat-guests" hidden></p>
             <p class="hint">Google grants appear above like tokens: create them under Keys &amp; tokens. Hermes reads mail as untrusted input, so keep this workspace's network narrow.</p>
           </section>
           <section class="card sandbox-only claude-only">
@@ -368,25 +369,39 @@
         <div class="access">
           <section class="card">
             <h2>Share this workspace</h2>
-            <p class="hint">A link for one person to watch (or drive) Claude here, from anywhere, through your sharing relay. They get only this workspace's terminal, plus the project files and the browser desktop if you tick them: nothing else of this UI. Links expire; revoke one any time and its guest is disconnected at once.</p>
+            <p class="hint">A link for one person to watch (or drive) <span class="agent-name">Claude</span> here, from anywhere, through your sharing relay. They get only this workspace's terminal, plus the project files and the browser desktop if you tick them: nothing else of this UI. Links expire; revoke one any time and its guest is disconnected at once.</p>
             <p class="hint warn-text" id="sh-off" hidden>Sharing isn't set up yet: see Settings → Sharing relay.</p>
             <form id="sh-form" class="add-form" autocomplete="off">
               <div class="row">
                 <label>Guest's name <input name="label" maxlength="60" placeholder="e.g. Sam" required></label>
+              </div>
+              <label class="check hermes-only" id="sh-link-wrap"><input type="checkbox" name="link" checked> <span>A link: the terminal, and the files or desktop if ticked</span></label>
+              <div class="row" id="sh-link-opts">
                 <label>Terminal <select name="terminal"><option value="view">watch only</option><option value="drive">watch and type</option></select></label>
                 <label>Project files <select name="files"><option value="none">no</option><option value="download">download</option><option value="upload">download and upload</option></select></label>
-                <label>Expires after <select name="expires"><option value="1h">1 hour</option><option value="8h" selected>8 hours</option><option value="24h">24 hours</option><option value="7d">7 days</option></select></label>
               </div>
               <label class="check" id="sh-desktop-wrap"><input type="checkbox" name="desktop" disabled> <span>The sandbox's browser desktop too <span class="muted">(interactive: only for a guest who types)</span></span></label>
-              <p class="hint warn-text" id="sh-drive-warn" hidden>A guest who types acts as Claude in this workspace: with its keys and tokens, its network access and its files.</p>
-              <div class="row"><button class="btn primary" type="submit">Create link</button></div>
+              <p class="hint warn-text" id="sh-drive-warn" hidden>A guest who types acts as <span class="agent-name">Claude</span> in this workspace: with its keys and tokens, its network access and its files.</p>
+              <div class="hermes-only" id="sh-chat-box">
+                <label class="check"><input type="checkbox" name="chat"> <span>Let them chat with the agent through its gateway <span class="muted">(their user ID joins the allowed users until the share ends)</span></span></label>
+                <div class="row" id="sh-chat-opts" hidden>
+                  <label>On <select name="chat_platform"></select></label>
+                  <label>Their user ID <input name="chat_user" maxlength="64" placeholder="123456789" autocomplete="off" spellcheck="false"></label>
+                </div>
+                <p class="hint" id="sh-chat-none" hidden>The gateway isn't on any chat platform yet: tick a Telegram, Discord or Slack token in the Access tab.</p>
+                <p class="hint warn-text" id="sh-chat-warn" hidden>A guest who chats gives the agent instructions, as you do: it acts with this workspace's tokens, Google grants and network access. The gateway restarts to let them in, and again when the share ends.</p>
+              </div>
+              <div class="row">
+                <label>Expires after <select name="expires"><option value="1h">1 hour</option><option value="8h" selected>8 hours</option><option value="24h">24 hours</option><option value="7d">7 days</option></select></label>
+              </div>
+              <div class="row"><button class="btn primary" type="submit" id="sh-submit">Create link</button></div>
               <p class="form-msg" id="sh-msg" role="status"></p>
             </form>
             <div class="sh-link" id="sh-link" hidden>
               <p class="hint">Send this link to <strong id="sh-link-who"></strong>. It's shown only now: if you lose it, make a new link.</p>
               <div class="row"><input id="sh-link-url" readonly spellcheck="false"><button class="btn" type="button" id="sh-copy">Copy</button></div>
             </div>
-            <h3>Links</h3>
+            <h3>Shares</h3>
             <div class="keylist" id="sh-list"></div>
           </section>
         </div>

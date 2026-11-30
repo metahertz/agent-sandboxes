@@ -1,6 +1,7 @@
 "use strict";
-// A guest's view of one shared workspace: its Claude terminal (watch or
-// drive), its project files and its browser desktop, as the share allows.
+// A guest's view of one shared workspace: its agent's terminal (Claude Code
+// or Hermes; watch or drive), its project files and its browser desktop, as
+// the share allows.
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -157,7 +158,9 @@ $("#f-file").addEventListener("change", async (ev) => {
   const mode = $("#g-mode");
   mode.textContent = g.me.terminal === "drive" ? "you can type" : "watching";
   mode.classList.toggle("drive", g.me.terminal === "drive");
-  mode.title = g.me.terminal === "drive" ? `Shared with ${g.me.label}: what you type goes to Claude` : `Shared with ${g.me.label}: view only`;
+  const agent = g.me.agent || "the agent";
+  mode.title = g.me.terminal === "drive" ? `Shared with ${g.me.label}: what you type goes to ${agent}` : `Shared with ${g.me.label}: view only`;
+  if (g.me.chat) mode.title += `. You can also chat with ${agent} on ${g.me.chat.platform}.`;
   $('[data-tab="files"]').hidden = g.me.files === "none";
   $("#f-upload").hidden = g.me.files !== "upload";
   if (g.me.desktop) { $("#g-desktop").href = g.me.desktop; $("#g-desktop").hidden = false; }

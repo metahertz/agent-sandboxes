@@ -59,6 +59,9 @@ if [[ "${WS_KIND:-}" == microvm ]]; then
     managed="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agent-sandboxes/$name/hermes-managed/config.yaml"
     "$ROOT/bin/microvm" ssh "$name" -- 'mkdir -p ~/.aio-hermes && cat > ~/.aio-hermes/config.yaml' < "$managed"
   fi
+  # A gateway's allowed users (the Access tab's and chat shares'), as of now:
+  # on its command line, since the VM reads its proxy.env only at boot
+  [[ ${WS_GATEWAY_ENV:-} =~ ^[A-Za-z0-9_=,.@\ -]*$ ]] || { echo "Bad WS_GATEWAY_ENV" >&2; exit 1; }
   prompt_env=""
   [[ -n $WS_PROMPT ]] && prompt_env="HERMES_EPHEMERAL_SYSTEM_PROMPT=$(printf '%q' "$WS_PROMPT") "
   case $mode/$agent in
@@ -71,7 +74,8 @@ if [[ "${WS_KIND:-}" == microvm ]]; then
     gateway/*)    remote="bash /run/aio-config/aio-hermes --install-only && { sudo systemctl reset-failed aio-hermes-gateway 2>/dev/null; \
 sudo systemd-run --unit=aio-hermes-gateway --uid=dev --gid=dev -p WorkingDirectory=/project \
 -p EnvironmentFile=/etc/environment -p Restart=on-failure -p RestartSec=10 \
--E HOME=/home/dev ${prompt_env:+-E $prompt_env}/bin/bash /run/aio-config/aio-hermes gateway run; }"; tty=() ;;
+-E HOME=/home/dev ${prompt_env:+-E $prompt_env}${WS_GATEWAY_ENV:+/usr/bin/env $WS_GATEWAY_ENV }\
+/bin/bash /run/aio-config/aio-hermes gateway run; }"; tty=() ;;
     shell/*)      remote="cd /project && exec bash -l"; tty=(-t) ;;
     exec/*)       remote="cd /project && ${1:?--exec needs a command}"; tty=() ;;
   esac

@@ -1,8 +1,11 @@
 """Sharing one workspace with someone online: share links, guest sessions.
 
-A share gives one guest (by link) one workspace's Claude terminal, to watch
-or to drive, and optionally its project files and the sandbox's browser
-desktop, until it expires or is revoked. Guests reach the UI's separate
+A share gives one guest (by link) one workspace's agent terminal (Claude
+Code or Hermes), to watch or to drive, and optionally its project files and
+the sandbox's browser desktop, until it expires or is revoked. For a Hermes
+workspace it can also let the guest chat with the agent through its gateway
+(their Telegram, Discord or Slack user ID joins the allowed users while the
+share lasts), with or without a link. Guests reach the UI's separate
 share listener (127.0.0.1:SHARE_PORT), which only ever serves guest routes;
 the relay (ui/relay.py, set up in Settings) keeps it reachable from the
 internet through a reverse SSH tunnel to your own VPS (Caddy there holds
@@ -35,6 +38,8 @@ FILE_MODES = ("none", "download", "upload")
 LABEL_RE = re.compile(r"^[^\x00-\x1f\x7f<>\"'&]{1,60}$")
 HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
 ID_RE = re.compile(r"^[a-f0-9]{12}$")
+CHAT_PLATFORMS = ("telegram", "discord", "slack")
+CHAT_USER_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")     # as the Access tab's allowed users
 
 
 def now() -> int:
@@ -125,23 +130,40 @@ def clean(body: dict) -> dict:
     ttl = body.get("expires", "8h")
     if ttl not in TTLS:
         raise ValueError(f"Expires: one of {', '.join(TTLS)}")
-    return {"label": label, "terminal": terminal, "files": files, "desktop": desktop, "ttl": TTLS[ttl]}
+    chat = None
+    if c := body.get("chat"):
+        platform, user = str(c.get("platform", "")), str(c.get("user", "")).strip()
+        if platform not in CHAT_PLATFORMS:
+            raise ValueError(f"Chat: one of {', '.join(CHAT_PLATFORMS)}")
+        if not CHAT_USER_RE.match(user):
+            raise ValueError("Chat: the guest's user ID on that platform (letters, digits, . _ @ -)")
+        chat = {"platform": platform, "user": user}
+    link = body.get("link", True) is not False
+    if not link:
+        if not chat:
+            raise ValueError("Nothing to share: a link, or chat with the agent")
+        terminal, files, desktop = "none", "none", False
+    return {"label": label, "terminal": terminal, "files": files, "desktop": desktop, "ttl": TTLS[ttl],
+            "chat": chat, "link": link}
 
 
-def create(workspace: str, body: dict) -> tuple[dict, str]:
-    opts = clean(body)
+def create(workspace: str, opts: dict) -> tuple[dict, str | None]:
+    """A new share from clean()'s options; its link's token (None: chat only)."""
     shares = load()
     sid = secrets.token_hex(6)
-    token = secrets.token_urlsafe(32)
+    token = secrets.token_urlsafe(32) if opts["link"] else None
     t = now()
     s = {"id": sid, "workspace": workspace, "label": opts["label"], "terminal": opts["terminal"],
          "files": opts["files"], "desktop": opts["desktop"], "created": t, "expires": t + opts["ttl"],
-         "revoked": 0, "token_sha256": _hash(token), "cap": secrets.token_hex(20)}
+         "revoked": 0, "token_sha256": _hash(token) if token else "", "cap": secrets.token_hex(20),
+         "chat": opts["chat"]}
     shares[sid] = s
     _prune(shares)
     save(shares)
-    log(f"{sid} created for {workspace} ({s['label']}: terminal {s['terminal']}, files {s['files']}, "
-        f"desktop {'on' if s['desktop'] else 'off'}, until {time.strftime('%Y-%m-%d %H:%M', time.localtime(s['expires']))})")
+    chat = f", chat as {s['chat']['platform']} user {s['chat']['user']}" if s["chat"] else ""
+    log(f"{sid} created for {workspace} ({s['label']}: "
+        + (f"terminal {s['terminal']}, files {s['files']}, desktop {'on' if s['desktop'] else 'off'}" if token
+           else "no link") + f"{chat}, until {time.strftime('%Y-%m-%d %H:%M', time.localtime(s['expires']))})")
     return s, token
 
 
@@ -156,7 +178,7 @@ def rotate(sid: str) -> tuple[dict, str] | None:
     """A new link (and desktop capability) for a share; the old one stops working."""
     shares = load()
     s = shares.get(sid)
-    if not active(s):
+    if not active(s) or not s.get("token_sha256"):        # chat-only shares have no link
         return None
     token = secrets.token_urlsafe(32)
     s["token_sha256"], s["cap"] = _hash(token), secrets.token_hex(20)
@@ -192,7 +214,7 @@ def by_token(token: str) -> dict | None:
         return None
     h = _hash(token)
     for s in load().values():
-        if secrets.compare_digest(s.get("token_sha256", ""), h) and active(s):
+        if s.get("token_sha256") and secrets.compare_digest(s["token_sha256"], h) and active(s):
             return s
     return None
 
@@ -204,7 +226,23 @@ def get(sid: str) -> dict | None:
 
 def public(s: dict) -> dict:
     return {k: s[k] for k in ("id", "workspace", "label", "terminal", "files", "desktop", "created", "expires",
-                              "revoked")} | {"active": active(s), "connected": connected(s["id"])}
+                              "revoked")} | {"active": active(s), "connected": connected(s["id"]),
+                                             "link": bool(s.get("token_sha256")), "chat": s.get("chat")}
+
+
+def chat_guests(workspace: str) -> list[dict]:
+    """The workspace's live chat grants: platform, user, the guest's name, until when."""
+    return sorted(({**s["chat"], "label": s["label"], "expires": s["expires"], "id": s["id"]}
+                   for s in load().values() if s["workspace"] == workspace and s.get("chat") and active(s)),
+                  key=lambda c: (c["platform"], c["user"]))
+
+
+def chat_users(workspace: str) -> dict[str, list[str]]:
+    """platform -> user IDs that live shares add to the gateway's allowed users."""
+    out: dict[str, list[str]] = {}
+    for c in chat_guests(workspace):
+        out.setdefault(c["platform"], []).append(c["user"])
+    return out
 
 
 def listing(workspace: str | None = None) -> list[dict]:
