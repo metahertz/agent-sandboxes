@@ -8,8 +8,10 @@ const SETTINGS_HASH = "#~settings";
 const IMPORT_HASH = "#~import";
 const HOST_HASH = "#~host";
 const WORKERS_HASH = "#~workers";
-const VIEW_OF_HASH = { [POOL_HASH]: "pool", [SETTINGS_HASH]: "settings", [IMPORT_HASH]: "import", [HOST_HASH]: "host", [WORKERS_HASH]: "workers" };
-const PAGES = { pool: "#pool", import: "#import", host: "#host", workers: "#workers", settings: "#settings" };   // view -> section
+const GUIDE_HASH = "#~hermes-setup";
+const VIEW_OF_HASH = { [POOL_HASH]: "pool", [SETTINGS_HASH]: "settings", [IMPORT_HASH]: "import", [HOST_HASH]: "host", [WORKERS_HASH]: "workers",
+  [GUIDE_HASH]: "guide" };
+const PAGES = { pool: "#pool", import: "#import", host: "#host", workers: "#workers", settings: "#settings", guide: "#guide" };   // view -> section
 const state = {
   workspaces: [],
   view: VIEW_OF_HASH[location.hash] || "ws",
@@ -42,6 +44,9 @@ const wsPath = (name, rest = "") => `workspaces/${encodeURIComponent(name)}${res
 
 const CONTAINER_TONE = { running: "ok", restarting: "warn", created: "warn", paused: "warn", exited: "bad", dead: "bad" };
 const CLAUDE_TONE = { running: "ok", exited: "warn" };
+const GATEWAY_TONE = { running: "ok", failed: "bad" };
+const AGENT_NAME = { claude: "Claude", hermes: "Hermes" };
+const agentName = (w) => AGENT_NAME[w?.agent] || "Claude";
 
 async function refresh() {
   try {
@@ -117,7 +122,7 @@ function matches(w, words) {
 function wsRow(w, act) {
   const b = el("button", { className: `ws-item${side.compact ? " compact" : ""}${act ? ` ${act}` : ""}${w.archived ? " archived" : ""}`, type: "button" });
   b.setAttribute("aria-current", String(state.view === "ws" && w.name === state.selected));
-  const ACT_TITLE = { working: "Claude is working", waiting: "Claude finished or needs you", unread: "New output since you looked" };
+  const ACT_TITLE = { working: `${agentName(w)} is working`, waiting: `${agentName(w)} finished or needs you`, unread: "New output since you looked" };
   const mark = el("span", { className: `act ${act}`, title: ACT_TITLE[act] || "" });
   mark.hidden = !act;
   b.append(el("span", { className: "n" }, mark, el("span", { className: "label", textContent: w.name })));
@@ -128,12 +133,12 @@ function wsRow(w, act) {
   const dots = el("span", { className: "dots" });
   const dc = el("span", { className: `dot ${CONTAINER_TONE[w.container] || "none"}`,
     title: `${w.kind === "microvm" ? "VM" : "Container"}: ${w.container}` });
-  const dl = el("span", { className: `dot ${CLAUDE_TONE[w.claude] || "none"}`, title: `Claude: ${w.claude}` });
+  const dl = el("span", { className: `dot ${CLAUDE_TONE[w.claude] || "none"}`, title: `${agentName(w)}: ${w.claude}` });
   dots.append(dc, dl);
   dots.hidden = !!w.archived;
   b.append(dots);
   const sub = w.dir.replace(/^\/home\/[^/]+/, "~") + (w.kind === "microvm" ? " · microVM" : "")
-    + ((w.tags || []).length ? ` · ${w.tags.map((t) => `#${t}`).join(" ")}` : "");
+    + (w.agent === "hermes" ? " · Hermes" : "") + ((w.tags || []).length ? ` · ${w.tags.map((t) => `#${t}`).join(" ")}` : "");
   b.append(el("span", { className: "sub", textContent: sub }));
   if (side.compact) b.title = sub;
   b.addEventListener("click", () => select(w.name));
@@ -318,7 +323,10 @@ function renderDetail() {
   $("#d-dir").textContent = w.dir;
   $$(".d-dir-inline").forEach((el) => (el.textContent = w.dir));
   const vm = w.kind === "microvm";
+  const agent = agentName(w);
   $("#detail").classList.toggle("is-vm", vm);
+  $("#detail").classList.toggle("is-hermes", w.agent === "hermes");
+  $$("#detail .agent-name").forEach((e) => (e.textContent = agent));
   $("#d-port-label").textContent = vm ? "microVM, slot" : "sandbox port";
   $("#d-port").textContent = w.port;
   $("#d-runtime").textContent = vm ? "VM" : "Container";
@@ -329,14 +337,24 @@ function renderDetail() {
   if (!views && VM_HIDDEN_TABS.includes(state.tab)) selectTab("claude");
   $("#builds-tab").hidden = !w.builds;
   if (!w.builds && state.tab === "builds") selectTab("claude");
-  setPill($("#d-claude"), "Claude", w.claude, CLAUDE_TONE[w.claude]);
+  setPill($("#d-claude"), agent, w.claude, CLAUDE_TONE[w.claude]);
   $("#d-pending").hidden = !w.policyPending;
-  if (renderArchived(w, vm)) return;
+  // Hermes' gateway (a VM's state comes from GET .../gateway: an ssh round trip)
+  const gw = w.gateway === "unknown" ? gatewayState[w.name] : w.gateway;
+  $("#d-gateway").hidden = w.agent !== "hermes" || !!w.archived;
+  if (w.agent === "hermes") {
+    setPill($("#d-gateway"), "gateway", gw || "…", GATEWAY_TONE[gw]);
+    if (w.gateway === "unknown" && !(w.name in gatewayState)) fetchGateway(w);
+    $('[data-act="gateway/start"]').disabled = gw === "running";
+    $('[data-act="gateway/stop"]').disabled = gw === "stopped";
+  }
+  if (renderArchived(w, vm)) { renderSetup(null); return; }
   const guests = w.guests || [];
   $("#d-guests").hidden = !guests.length;
   $("#d-guests").textContent = guests.length === 1 ? `guest: ${guests[0]}` : `${guests.length} guests`;
   $("#d-guests").title = guests.length ? `In the terminal now: ${guests.join(", ")}` : "";
   if (state.tab === "share" && guests.join() !== shareSeen.guests) loadShares();
+  renderSetup(w);
 
   const up = w.container === "running";
   for (const b of $$('[data-act="container/start"]')) b.disabled = up;
@@ -350,9 +368,9 @@ function renderDetail() {
   const overlay = $("#term-overlay");
   overlay.hidden = w.claude !== "stopped";
   $("#term-overlay-msg").textContent = up
-    ? "Claude isn't running in this workspace."
-    : vm ? "Claude isn't running. Start the VM first: Claude runs inside it."
-      : "Claude isn't running. Start the container first so it can use the browser.";
+    ? `${agent} isn't running in this workspace.`
+    : vm ? `${agent} isn't running. Start the VM first: ${agent} runs inside it.`
+      : `${agent} isn't running. Start the container first so it can use the browser.`;
   if (state.tab === "claude" && w.claude !== "stopped") ensureTerm(w);
   if (w.claude === "stopped" && term.for === w.name) disconnectTerm();
 
@@ -416,7 +434,8 @@ function select(name) {
   if (state.tab === "builds") loadBuilds(true);
 }
 
-const PAGE_LOAD = { pool: () => loadPool(), import: () => loadImport(), host: () => loadHost(), workers: () => loadBuildHost(), settings: () => loadSettings() };
+const PAGE_LOAD = { pool: () => loadPool(), import: () => loadImport(), host: () => loadHost(), workers: () => loadBuildHost(),
+  settings: () => loadSettings(), guide: () => loadGuide() };
 
 function showPage(view) {
   setNav(false);
@@ -442,8 +461,22 @@ const VM_HIDDEN_TABS = ["browser", "vscode", "shell", "files"];
 
 const ACT_LABEL = {
   "container/start": "Starting container…", "container/stop": "Stopping container…",
-  "claude/start": "Starting Claude…", "claude/restart": "Restarting Claude…", "claude/stop": "Stopping Claude…",
+  "claude/start": "Starting {}…", "claude/restart": "Restarting {}…", "claude/stop": "Stopping {}…",
+  "gateway/start": "Starting the gateway (in a VM, the first start installs Hermes: minutes)…",
+  "gateway/stop": "Stopping the gateway…",
 };
+
+// microVM workspaces' gateway states, fetched on demand
+const gatewayState = {};
+async function fetchGateway(w) {
+  gatewayState[w.name] = "…";
+  try {
+    gatewayState[w.name] = (await api("GET", wsPath(w.name, "/gateway"))).state;
+  } catch (e) {
+    gatewayState[w.name] = "unknown";
+  }
+  if (current()?.name === w.name) renderDetail();
+}
 
 document.addEventListener("click", async (ev) => {
   const btn = ev.target.closest("[data-act]");
@@ -453,10 +486,11 @@ document.addEventListener("click", async (ev) => {
   const act = btn.dataset.act;
   $$("[data-act]").forEach((b) => (b.disabled = true));
   msg(w.kind === "microvm" && act.startsWith("container/")
-    ? (act === "container/start" ? "Starting VM…" : "Stopping VM…") : ACT_LABEL[act] || "Working…");
+    ? (act === "container/start" ? "Starting VM…" : "Stopping VM…") : (ACT_LABEL[act] || "Working…").replace("{}", agentName(w)));
   try {
     await api("POST", wsPath(w.name, `/${act}`));
-    msg("");
+    msg(act === "gateway/start" ? "Gateway started; its output is in the Logs tab." : "");
+    if (act.startsWith("gateway/") || act.startsWith("container/")) delete gatewayState[w.name];
     if (act.startsWith("claude/")) disconnectTerm();
     if (act !== "claude/stop" && act.startsWith("claude/")) selectTab("claude");
   } catch (e) {
@@ -471,7 +505,7 @@ $("#remove-btn").addEventListener("click", () => {
   $("#rm-name").textContent = w.name;
   $("#rm-dir").textContent = w.dir;
   $("#rm-what").textContent = w.kind === "microvm"
-    ? "VM and its disk (Claude's login there, Docker images, anything outside /project)" : "container and its key";
+    ? `VM and its disk (${agentName(w)}'s login there, Docker images, anything outside /project)` : "container and its key";
   $("#remove-confirm").hidden = false;
 });
 const hideConfirm = () => { $("#remove-confirm").hidden = true; $("#archive-confirm").hidden = true; };
@@ -534,6 +568,9 @@ $("#new-toggle").addEventListener("click", () => {
 newForm.elements.kind.addEventListener("change", () => {
   $("#new-kind-hint").hidden = newForm.elements.kind.value !== "microvm";
 });
+newForm.elements.agent.addEventListener("change", () => {
+  $("#new-agent-hint").hidden = newForm.elements.agent.value !== "hermes";
+});
 $("#new-cancel").addEventListener("click", () => {
   newForm.hidden = true;
   $("#new-toggle").hidden = false;
@@ -544,6 +581,7 @@ newForm.addEventListener("submit", async (ev) => {
   const name = newForm.elements.name.value.trim();
   const dir = newForm.elements.dir.value.trim();
   const kind = newForm.elements.kind.value;
+  const agent = newForm.elements.agent.value;
   const out = $("#new-msg");
   out.classList.remove("err");
   out.textContent = kind === "microvm"
@@ -551,15 +589,18 @@ newForm.addEventListener("submit", async (ev) => {
     : "Creating workspace and starting its container…";
   $$("button", newForm).forEach((b) => (b.disabled = true));
   try {
-    const res = await api("POST", "workspaces", { name, dir: dir || undefined, kind });
+    const res = await api("POST", "workspaces", { name, dir: dir || undefined, kind, agent });
     newForm.reset();
     $("#new-kind-hint").hidden = true;
+    $("#new-agent-hint").hidden = true;
     newForm.hidden = true;
     $("#new-toggle").hidden = false;
     out.textContent = "";
     await refresh();
     select(res.name);
-    msg(res.notes?.length ? res.notes.join(" · ") : `Created ${res.name}. Start Claude when you're ready.`);
+    msg(res.notes?.length ? res.notes.join(" · ") : agent === "hermes"
+      ? `Created ${res.name}. Pick its model provider in the Access tab, then start Hermes.`
+      : `Created ${res.name}. Start Claude when you're ready.`);
   } catch (e) {
     out.classList.add("err");
     out.textContent = e.message;
@@ -1095,8 +1136,16 @@ async function loadLogs() {
   $("#logs").textContent = "Loading…";
   try {
     const { log } = await api("GET", wsPath(w.name, "/logs"));
+    let text = log || "(no output)";
+    if (w.agent === "hermes") {
+      try {
+        const g = await api("GET", wsPath(w.name, "/gateway"));
+        gatewayState[w.name] = g.state;
+        text += `\n\n──── Hermes gateway (${g.state}) ────\n${g.log || "(no output)"}`;
+      } catch (e) { text += `\n\n──── Hermes gateway ────\n${e.message}`; }
+    }
     const el = $("#logs");
-    el.textContent = log || "(no output)";
+    el.textContent = text;
     el.scrollTop = el.scrollHeight;
   } catch (e) {
     $("#logs").textContent = e.message;
@@ -1382,6 +1431,7 @@ function checkItem(name, value, checked, title, sub) {
 
 const lines = (text) => text.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 
+let poolTokenIds = [];
 async function loadAccess() {
   const w = current();
   if (!w) return;
@@ -1396,6 +1446,7 @@ async function loadAccess() {
     ssh.replaceChildren(...pool.ssh.map((k) =>
       checkItem("ssh", k.id, policy.ssh_keys.includes(k.id), k.id, `${k.type} ${k.fingerprint}`)));
     if (!pool.ssh.length) ssh.append(el("p", { className: "muted", textContent: "No SSH keys in the pool yet — add one under Keys & tokens." }));
+    poolTokenIds = pool.tokens.map((t) => t.id);
     const tok = $("#acc-tokens");
     tok.replaceChildren(...pool.tokens.map((t) =>
       checkItem("token", t.id, policy.tokens.includes(t.id), t.id, `${t.label} → $${t.env_var}`)));
@@ -1419,6 +1470,19 @@ async function loadAccess() {
     form.elements.browser_memory.value = policy.limits.browser_memory || "";
     form.elements.browser_cpus.value = policy.limits.browser_cpus || "";
     form.elements.claude_md.checked = policy.claude_md;
+    const llm = $("#acc-hermes-llm");
+    const llmTokens = pool.tokens.filter((t) => LLM_SERVICES.includes(t.service));
+    llm.replaceChildren(
+      ...llmTokens.map((t) => el("option", { value: t.id, textContent: `${t.id} (${t.label})` })),
+      el("option", { value: NEW_LLM, textContent: "Add an API key…" }),
+      el("option", { value: "", textContent: "A server that needs no key" }));
+    // Nothing set yet: offer the first pool key, or adding one
+    llm.value = policy.hermes?.llm || (policy.hermes?.base_url ? "" : llmTokens[0]?.id || NEW_LLM);
+    form.elements.hermes_model.value = policy.hermes?.model || "";
+    form.elements.hermes_base_url.value = policy.hermes?.base_url || "";
+    for (const p of ["telegram", "discord", "slack"]) form.elements[`users_${p}`].value = policy.hermes?.allowed_users?.[p] || "";
+    for (const n of ["hermes_new_id", "hermes_new_url", "hermes_new_key"]) form.elements[n].value = "";
+    hermesLlmChanged();
     form.elements.vm_browser.checked = !!policy.vm_browser;
     form.elements.builds.checked = !!policy.builds;
     form.elements.container.value = policy.network.container;
@@ -1435,9 +1499,43 @@ async function saveAccess(restart) {
   const form = $("#access-form");
   const out = $("#acc-msg");
   out.classList.remove("err");
+  let llm = w.agent === "hermes" ? form.elements.hermes_llm.value : "";
+  if (llm === NEW_LLM) {
+    // Add the key to the pool first; the policy below then ticks and uses it
+    const service = form.elements.hermes_new_service.value;
+    const url = form.elements.hermes_new_url.value.trim();
+    const id = form.elements.hermes_new_id.value.trim() || defaultLlmId(service, url);
+    const key = form.elements.hermes_new_key.value.trim();
+    if (!key) {
+      out.textContent = service === "custom"
+        ? "Hermes model: paste the server's API key, or pick “A server that needs no key”."
+        : "Hermes model: paste the API key.";
+      out.classList.add("err");
+      return;
+    }
+    out.textContent = "Adding the key to the pool…";
+    try {
+      await api("POST", "pool/tokens", { id, service, secret: key,
+        custom: service === "custom" ? { upstream: url, header: "Authorization", format: "Bearer {}",
+          env_var: `${id.toUpperCase().replace(/-/g, "_").replace(/^(\d)/, "LLM_$1")}_API_KEY` } : undefined });
+    } catch (e) {
+      out.textContent = `Hermes model: ${e.message}`;
+      out.classList.add("err");
+      return;
+    }
+    llm = id;
+    // It's in the pool now: a retry (if the policy below fails) picks it, not adds it again
+    poolTokenIds.push(id);
+    const sel = form.elements.hermes_llm;
+    sel.insertBefore(el("option", { value: id, textContent: id }), sel.querySelector(`option[value="${NEW_LLM}"]`));
+    sel.value = id;
+    hermesLlmChanged();
+  }
+  const tokens = $$('input[name="token"]:checked', form).map((i) => i.value);
+  if (llm && !tokens.includes(llm)) tokens.push(llm);     // the provider's key comes with it
   const body = {
     ssh_keys: $$('input[name="ssh"]:checked', form).map((i) => i.value),
-    tokens: $$('input[name="token"]:checked', form).map((i) => i.value),
+    tokens,
     signing: $$('input[name="signing"]:checked', form).map((i) => i.value),
     network: { mode: form.elements.mode?.value || "claude-code", allow: lines(form.elements.allow.value), deny: lines(form.elements.deny.value),
       container: form.elements.container.value || "open", listen: lines(form.elements.listen.value) },
@@ -1447,19 +1545,24 @@ async function saveAccess(restart) {
     claude_md: form.elements.claude_md.checked,
     vm_browser: form.elements.vm_browser.checked,
     builds: form.elements.builds.checked,
+    hermes: { llm, model: form.elements.hermes_model.value.trim(),
+      base_url: form.elements.hermes_base_url.value.trim(),
+      allowed_users: Object.fromEntries(["telegram", "discord", "slack"].map((p) =>
+        [p, lines(form.elements[`users_${p}`].value).join(",")])) },
   };
   out.textContent = "Saving…";
   try {
     const res = await api("PUT", wsPath(w.name, "/policy"), body);
     if (restart) {
-      out.textContent = `Saved.${res.notes?.length ? ` ${res.notes.join(" ")}` : ""} Restarting Claude…`;
+      out.textContent = `Saved.${res.notes?.length ? ` ${res.notes.join(" ")}` : ""} Restarting ${agentName(w)}…`;
       await api("POST", wsPath(w.name, "/claude/restart"));
       disconnectTerm();
-      out.textContent = "Saved and Claude restarted with the new policy.";
+      out.textContent = `Saved and ${agentName(w)} restarted with the new policy.`
+        + (w.gateway === "running" ? " Restart the gateway too (Stop, Start) for it." : "");
     } else {
       out.textContent = (res.pending
-        ? "Saved. SSH key changes are live; restart Claude for the rest."
-        : w.claude === "stopped" ? "Saved. Applies when Claude starts." : "Saved and applied.")
+        ? `Saved. SSH key changes are live; restart ${agentName(w)} for the rest.`
+        : w.claude === "stopped" ? `Saved. Applies when ${agentName(w)} starts.` : "Saved and applied.")
         + (res.notes?.length ? ` ${res.notes.join(" ")}` : "");
     }
   } catch (e) {
@@ -1469,6 +1572,28 @@ async function saveAccess(restart) {
   await refresh();
 }
 $("#access-form").addEventListener("submit", (ev) => { ev.preventDefault(); saveAccess(false); });
+// Pool token services Hermes can use as its model provider
+const LLM_SERVICES = ["openrouter", "openai", "custom"];
+const NEW_LLM = "+new";
+function hermesLlmChanged() {
+  const v = $("#acc-hermes-llm").value;
+  $("#acc-hermes-url").hidden = v !== "";
+  $("#acc-hermes-new").hidden = v !== NEW_LLM;
+  $("#acc-hermes-new-url").hidden = $("#acc-hermes-new-service").value !== "custom";
+}
+// A free pool name for a new provider key: openrouter, openai, llm-<host>
+function defaultLlmId(service, url) {
+  let host = "";
+  try { host = new URL(url).hostname; } catch { /* the server says what's wrong with the URL */ }
+  const clean = (s) => s.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 36);
+  const base = clean(service === "custom" ? `llm-${host || "server"}` : service) || "llm";
+  const taken = new Set(poolTokenIds);
+  let id = base;
+  for (let i = 2; taken.has(id); i++) id = `${base}-${i}`;
+  return id;
+}
+$("#acc-hermes-llm").addEventListener("change", hermesLlmChanged);
+$("#acc-hermes-new-service").addEventListener("change", hermesLlmChanged);
 $("#acc-restart").addEventListener("click", () => saveAccess(true));
 
 // ------------------------------------------------------------------ keys & tokens pool
@@ -1492,7 +1617,7 @@ function renderMatrix(table, kind, items, describe) {
         cb.disabled = true;
         try {
           await api("PUT", `pool/${kind}/${encodeURIComponent(it.id)}/workspaces`, { workspaces: want });
-          poolMsg(kind === "tokens" ? `${it.id}: restart Claude in ${n} to apply.` : `${it.id}: applied.`);
+          poolMsg(kind === "tokens" ? `${it.id}: restart the agent in ${n} to apply.` : `${it.id}: applied.`);
         } catch (e) {
           cb.checked = !cb.checked;
           poolMsg(e.message, true);
@@ -1577,10 +1702,12 @@ async function loadPool() {
   } catch (e) {
     return poolMsg(e.message, true);
   }
+  loadGoogle();
   renderMatrix($("#m-ssh"), "ssh", poolData.ssh, (k) => `${k.type} ${k.fingerprint} · ${k.comment}`);
   renderMatrix($("#m-signing"), "signing", poolData.signing || [], (s) =>
     `${s.name} · team ${s.team} · ${new Date(s.expires) < new Date() ? "EXPIRED " : "until "}${day(s.expires)}`);
-  renderMatrix($("#m-tokens"), "tokens", poolData.tokens, (t) => t.service === "plain" ? `${t.label} → $${t.env_var} · ${t.sent_as}`
+  renderMatrix($("#m-tokens"), "tokens", poolData.tokens, (t) => t.service === "google" ? `${t.label} → $${baseUrlVar(t.id)} · ${t.detail}`
+    : t.service === "plain" ? `${t.label} → $${t.env_var} · ${t.sent_as}`
     : `${t.label} (${t.upstream}) → $${t.env_var}${t.sent_as ? ` · ${t.sent_as}` : ""}`
     + (t.upstream.startsWith("http://") ? ` · call it via $${baseUrlVar(t.id)}` : ""));
   const sel = $("#tok-service");
@@ -1588,10 +1715,55 @@ async function loadPool() {
     for (const [k, v] of Object.entries(poolData.services)) sel.append(el("option", { value: k, textContent: `${v.label} → $${v.env_var}` }));
     sel.append(el("option", { value: "custom", textContent: "Custom API, client ID or other value…" }));
     sel.append(el("option", { value: "plain", textContent: "Plain value, visible to the agent (env var)…" }));
+    sel.append(el("option", { value: "google", textContent: "Google (Gmail, Calendar): a grant on a connected account…" }));
     for (const [k, v] of Object.entries(poolData.ascPresets || {})) $("#tok-asc-preset").append(el("option", { value: k, textContent: v }));
     $("#tok-asc-preset").value = "testflight";
   }
 }
+
+// ---- Google grants in the token form
+
+let googleData = null;
+
+async function showGoogleFields(on) {
+  $("#tok-google").hidden = !on;
+  if (!on) return;
+  try {
+    googleData = await api("GET", "google");
+  } catch (e) {
+    $("#tok-g-detail").textContent = e.message;
+    return;
+  }
+  const acc = $("#tok-g-account");
+  acc.replaceChildren(...googleData.accounts.map((a) => el("option", { value: a.id, textContent: `${a.email} (${a.scopes.join(", ")})` })));
+  if (!googleData.accounts.length) acc.append(el("option", { value: "", textContent: "None yet: connect one in Google accounts below" }));
+  const pre = $("#tok-g-preset");
+  if (!pre.options.length) {
+    for (const [k, v] of Object.entries(googleData.presets)) pre.append(el("option", { value: k, textContent: v.label }));
+  }
+  googlePresetChanged();
+}
+
+async function googlePresetChanged() {
+  const p = googleData?.presets[$("#tok-g-preset").value];
+  if (!p) return;
+  $("#tok-g-detail").textContent = `${p.detail} Needs the account connected with ${p.scope}.`;
+  $("#tok-g-label-wrap").hidden = !p.needsLabel;
+  const aid = $("#tok-g-account").value;
+  if (!p.needsLabel || !aid) return;
+  const sel = $("#tok-g-label");
+  sel.replaceChildren(el("option", { value: "", textContent: "Loading labels…" }));
+  try {
+    const { labels } = await api("GET", `google/accounts/${encodeURIComponent(aid)}/labels`);
+    sel.replaceChildren(...labels.sort((a, b) => a.name.localeCompare(b.name))
+      .map((l) => el("option", { value: l.id, textContent: l.name === l.id ? l.name : `${l.name} (${l.id})` })));
+  } catch (e) {
+    sel.replaceChildren(el("option", { value: "", textContent: e.message }));
+  }
+}
+$("#tok-g-preset").addEventListener("change", googlePresetChanged);
+$("#tok-g-account").addEventListener("change", googlePresetChanged);
+
 
 // The add forms double as edit forms: the name is fixed, and a token's value
 // (never sent to the page) is kept unless a new one is typed
@@ -1646,6 +1818,13 @@ function editToken(t) {
     f.asc_key_id.value = st.key_id || "";
     f.asc_issuer_id.value = st.issuer_id || "";
     f.asc_preset.value = st.preset || "testflight";
+  } else if (t.service === "google") {
+    // the account's presets and labels load first
+    showGoogleFields(true).then(() => {
+      f.g_account.value = st.account || "";
+      f.g_preset.value = st.preset || "";
+      return googlePresetChanged();
+    }).then(() => { if (st.gmail_label) f.g_label.value = st.gmail_label; });
   }
   tokServiceChanged();
 }
@@ -1674,8 +1853,11 @@ function tokServiceChanged() {
   $("#tok-custom").hidden = v !== "custom";
   $("#tok-plain").hidden = v !== "plain";
   $("#tok-asc").hidden = !asc;
-  $("#tok-secret").hidden = asc;
-  $("#add-tokens").elements.secret.required = !asc && !poolEditing.tokens;
+  const google = v === "google";
+  if (google !== !$("#tok-google").hidden) showGoogleFields(google);
+  $("#tok-edit-hint").hidden = !poolEditing.tokens || google;
+  $("#tok-secret").hidden = asc || google;
+  $("#add-tokens").elements.secret.required = !asc && !google && !poolEditing.tokens;
   tokModeChanged();
 }
 function tokModeChanged() {
@@ -1737,8 +1919,11 @@ $("#add-tokens").addEventListener("submit", (ev) => {
   const f = ev.currentTarget.elements;
   const service = f.service.value;
   const asc = service === "appstoreconnect";
+  const label = $("#tok-g-label");
   submitAdd(ev.currentTarget, "pool/tokens", { id: f.id.value.trim(), service, secret: asc ? f.asc_p8.value : f.secret.value,
     plain: service === "plain" ? { env_var: f.plain_env.value.trim(), note: f.plain_note.value.trim() } : undefined,
+    google: service === "google" ? { account: f.g_account.value, preset: f.g_preset.value,
+      label: label.value, label_name: label.selectedOptions[0]?.textContent || "" } : undefined,
     asc: asc ? { key_id: f.asc_key_id.value.trim(), issuer_id: f.asc_issuer_id.value.trim(), preset: f.asc_preset.value } : undefined,
     custom: service === "custom" ? { upstream: f.upstream.value.trim(), env_var: f.env_var.value.trim(), mode: f.mode.value,
       header: f.header.value.trim(), format: f.format.value.trim(), param: f.param.value.trim(), path: f.path.value.trim() } : undefined },
@@ -2053,8 +2238,131 @@ $("#auth-logout-others").addEventListener("click", async () => {
   loadAuth();
 });
 
+// ---- Keys & tokens: Google accounts (OAuth client, connected accounts)
+
+function gMsg(text, isErr = false) {
+  $("#g-msg").textContent = text;
+  $("#g-msg").classList.toggle("err", isErr);
+}
+
+let googleState = null;      // the last GET google
+async function loadGoogle() {
+  let g;
+  try { g = await api("GET", "google"); } catch (e) { return gMsg(e.message, true); }
+  googleState = g;
+  const kind = { web: "Web application", desktop: "Desktop app" }[g.clientType];
+  $("#g-client-state").textContent = g.client ? `${kind} client ${g.clientId}` : "none yet: set one up first";
+  $("#g-setup").open = !g.client;
+  const cf = $("#g-client-form").elements;
+  cf.client_id.value = g.clientId || "";
+  if (!g.client) cf.type.value = g.callbackProblem ? "desktop" : "web";
+  $("#g-callback").textContent = g.callback;
+  $("#g-callback-problem").textContent = g.callbackProblem;
+  $("#g-step-web").hidden = !!g.callbackProblem;
+  $("#g-step-desktop").hidden = !g.callbackProblem;
+  $("#g-redirect").textContent = g.redirect;
+
+  // Connect: straight back here with a Web client (when Google allows this
+  // page's name), else the paste-back way (a Desktop client)
+  $("#g-connect-form").hidden = !g.client;
+  const redirect = g.clientType === "web" && !g.callbackProblem;
+  $("#g-signin").textContent = redirect ? "Sign in with Google" : "Open Google consent ↗";
+  const hint = $("#g-connect-hint");
+  hint.textContent = g.clientType === "web" && g.callbackProblem
+    ? `${g.callbackProblem} A Web application client can only send you back to a page Google accepts; for this address, set up a Desktop app client instead.`
+    : redirect && g.callbackListed === false
+      ? `Your client's JSON doesn't list ${g.callback} as an authorized redirect URI: add it in Google Cloud Console (then save the client again), or Google will refuse the sign-in.`
+      : "";
+  hint.hidden = !hint.textContent;
+  $("#g-signin").disabled = g.clientType === "web" && !!g.callbackProblem;
+
+  const rows = g.accounts.map((a) => {
+    const del = el("button", { className: "btn ghost danger", type: "button", textContent: "Disconnect" });
+    del.addEventListener("click", async () => {
+      if (!confirm(`Disconnect ${a.email}? Google revokes this app's access, and its grants are removed from every workspace.`)) return;
+      try { await api("DELETE", `google/accounts/${encodeURIComponent(a.id)}`); gMsg(`Disconnected ${a.email}.`); }
+      catch (e) { gMsg(e.message, true); }
+      loadGoogle();
+    });
+    return el("div", { className: "keyrow" },
+      el("div", {}, el("strong", { textContent: a.email || a.id }),
+        el("div", { className: "muted mono", textContent: `${a.id} · ${a.scopes.join(", ") || "no API scopes"}` })), del);
+  });
+  if (!rows.length) rows.push(el("p", { className: "muted", textContent: "No Google accounts connected." }));
+  $("#g-accounts").replaceChildren(...rows);
+  const box = $("#g-scopes");
+  if (!box.children.length) {
+    box.append(...g.scopes.map((sc) => el("label", { className: "check" },
+      el("input", { type: "checkbox", name: "scope", value: sc, checked: sc === "gmail.readonly" }),
+      el("span", { textContent: sc }))));
+  }
+}
+
+let googleConnectState = "";
+$("#g-client-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.currentTarget.elements;
+  try {
+    const r = await api("PUT", "google/client", { json: f.json.value.trim() || undefined, client_id: f.client_id.value.trim(),
+      client_secret: f.client_secret.value.trim(), type: f.type.value });
+    f.client_secret.value = "";
+    f.json.value = "";
+    gMsg(`OAuth client saved (${r.type === "web" ? "Web application" : "Desktop app"}). Now connect an account.`);
+  } catch (e) { gMsg(e.message, true); }
+  loadGoogle();
+});
+$("#g-copy").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText($("#g-callback").textContent);
+    gMsg("Copied the redirect URI.");
+  } catch {
+    getSelection().selectAllChildren($("#g-callback"));     // no clipboard over plain HTTP: select it
+    gMsg("Selected: copy it with Ctrl+C / ⌘C.");
+  }
+});
+async function googleConnect(redirect) {
+  const scopes = $$('#g-scopes input:checked').map((i) => i.value);
+  try {
+    const r = await api("POST", "google/connect", { scopes, redirect });
+    if (redirect) {
+      gMsg("Taking you to Google…");
+      location.assign(r.url);        // Google sends you back to this page
+      return;
+    }
+    googleConnectState = r.state;
+    window.open(r.url, "_blank", "noopener");
+    $("#g-finish").hidden = false;
+    gMsg("Allow access in the Google tab, then paste the address it ends on below.");
+  } catch (e) { gMsg(e.message, true); }
+}
+$("#g-connect-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  googleConnect(googleState?.clientType === "web" && !googleState.callbackProblem);
+});
+$("#g-finish-btn").addEventListener("click", async () => {
+  const f = $("#g-connect-form").elements;
+  try {
+    const r = await api("POST", "google/finish", { url: f.url.value.trim() });
+    f.url.value = "";
+    $("#g-finish").hidden = true;
+    gMsg(`Connected ${r.email} (${r.scopes.join(", ") || "no API scopes granted"}). Create grants for it with + Add token (service Google).`);
+    if (!$("#tok-google").hidden) showGoogleFields(true);
+  } catch (e) { gMsg(e.message, true); }
+  loadGoogle();
+});
+// Back from Google's sign-in (GET /oauth/google/callback sends you here)
+function googleReturn() {
+  const q = new URLSearchParams(location.search);
+  if (!q.has("google") && !q.has("google_error")) return;
+  if (q.has("google")) gMsg(`Connected ${q.get("google")}. Create grants for it with + Add token (service Google).`);
+  else gMsg(q.get("google_error"), true);
+  history.replaceState(null, "", location.pathname + location.hash);
+  $("#google-card").scrollIntoView({ block: "center" });
+}
+
 async function loadSettings() {
   loadAuth();
+  loadBuildHost();
   try {
     const st = await api("GET", "settings/monitoring");
     loadClaudeMd();
@@ -2340,19 +2648,379 @@ $("#bk-prune").addEventListener("click", async () => {
   } catch (e) { bkMsg(e.message, true); }
 });
 
-// ------------------------------------------------------------------ boot
+// ------------------------------------------------------------------ guided Hermes setup
 
-window.addEventListener("hashchange", () => {
-  const view = VIEW_OF_HASH[location.hash];
-  if (view) return state.view !== view && showPage(view);
-  const name = decodeURIComponent(location.hash.slice(1));
-  if (name && (name !== state.selected || state.view !== "ws")) select(name);
+const GUIDE_STEPS = ["where", "model", "chat", "google", "network", "review"];
+const CHAT_SERVICES = { telegram: ["telegram"], discord: ["discord"], slack: ["slack-bot", "slack-app"] };
+const SERVICE_NAME = { openrouter: "OpenRouter", openai: "OpenAI", custom: "server", telegram: "Telegram bot",
+  discord: "Discord bot", "slack-bot": "Slack bot", "slack-app": "Slack app" };
+const MODEL_HINT = {
+  pool: ["", "The model name that provider serves."],
+  openrouter: ["e.g. anthropic/claude-sonnet-4.5", "OpenRouter's model ID, provider/model, as listed on openrouter.ai/models."],
+  openai: ["e.g. gpt-4.1", "An OpenAI model name."],
+  custom: ["e.g. qwen3-32b", "A model your server serves (its /v1/models list)."],
+  keyless: ["e.g. llama3.1:8b", "A model your server serves (for Ollama, as `ollama list` shows it)."],
+};
+// guide.run: what the Create step has done so far, so a retry carries on from there
+const guide = { step: 0, status: null, pool: null, run: null };
+const gf = $("#guide-form");
+const gEl = gf.elements;
+
+function guideMsg(text, isErr = false) {
+  $("#guide-msg").textContent = text;
+  $("#guide-msg").classList.toggle("err", isErr);
+}
+
+// A pool token id that isn't taken: <workspace>-<what>
+function freeTokenId(base, taken) {
+  base = base.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 36) || "token";
+  let id = base;
+  for (let i = 2; taken.has(id); i++) id = `${base}-${i}`;
+  taken.add(id);
+  return id;
+}
+const envFromId = (id) => `${id.toUpperCase().replace(/-/g, "_").replace(/^(\d)/, "LLM_$1")}_API_KEY`;
+
+async function loadGuide() {
+  if (guide.run?.done) resetGuide();
+  showGuideStep(guide.step);
+  try {
+    [guide.status, guide.pool] = await Promise.all([api("GET", "setup/hermes"), api("GET", "pool")]);
+  } catch (e) {
+    guideMsg(/not found/i.test(e.message)
+      ? "The web UI service is running older code than these pages: restart it (Host page, or sudo systemctl restart agent-sandboxes-ui), then reload."
+      : `Couldn't load this host's status: ${e.message}`, true);
+    $("#guide-next").disabled = true;
+    return;
+  }
+  const st = guide.status;
+  for (const kind of ["sandbox", "microvm"]) {
+    const problems = st[kind];
+    const box = $(`[data-ready="${kind}"]`);
+    const radio = $(`#guide-kinds input[value="${kind}"]`);
+    radio.disabled = problems.length > 0;
+    box.className = `guide-ready ${problems.length ? "warn" : "ok"}`;
+    box.replaceChildren(problems.length ? `Not ready: ${problems.join("; ")}.` : "Ready on this host.");
+    if (problems.length && kind === "sandbox") {
+      const b = el("button", { type: "button", className: "linkish", textContent: "Open the Host page to run it" });
+      b.addEventListener("click", () => showPage("host"));
+      box.append(" ", b);
+    }
+  }
+  if (!gf.querySelector('input[name="kind"]:checked:not(:disabled)')) {
+    const first = gf.querySelector('input[name="kind"]:not(:disabled)');
+    if (first) first.checked = true;
+  }
+  guideDirPlaceholder();
+
+  // Model: keys already in the pool
+  const llms = guide.pool.tokens.filter((t) => LLM_SERVICES.includes(t.service));
+  const sel = $("#guide-llm-pool");
+  const was = sel.value;
+  sel.replaceChildren(...llms.map((t) => el("option", { value: t.id, textContent: `${t.id} (${t.label})` })));
+  if (was) sel.value = was;
+  $("#guide-llm-pool-wrap").hidden = !llms.length;
+  if (!gf.querySelector('input[name="llm_kind"]:checked'))
+    gf.querySelector(`input[name="llm_kind"][value="${llms.length ? "pool" : "openrouter"}"]`).checked = true;
+
+  // Chat: an existing token of that kind, or a new one
+  for (const span of $$(".guide-tok", gf)) {
+    const service = span.dataset.service;
+    const have = guide.pool.tokens.filter((t) => t.service === service);
+    const prev = gEl[`tok_${service}`]?.value;
+    const typed = gEl[`tok_${service}_new`]?.value || "";
+    const pick = el("select", { name: `tok_${service}` },
+      ...have.map((t) => el("option", { value: t.id, textContent: `${t.id} (in the pool)` })),
+      el("option", { value: "", textContent: "A new token…" }));
+    pick.hidden = !have.length;
+    pick.value = prev ?? (have[0]?.id || "");
+    const input = el("input", { name: `tok_${service}_new`, type: "password", spellcheck: false, value: typed,
+      placeholder: service === "slack-bot" ? "xoxb-…" : service === "slack-app" ? "xapp-…" : "" });
+    const sync = () => (input.hidden = !!pick.value);
+    pick.addEventListener("change", sync);
+    sync();
+    span.replaceChildren(pick, input);
+  }
+
+  // Google grants already made
+  const box = $("#guide-google");
+  const grants = guide.pool.tokens.filter((t) => t.service === "google");
+  const ticked = new Set($$('input[name="google"]:checked', gf).map((i) => i.value));
+  box.replaceChildren(...grants.map((t) => checkItem("google", t.id, ticked.has(t.id), t.id, t.detail || t.label)));
+  if (!grants.length) {
+    const g = st.google;
+    const p = el("p", { className: "hint" }, !g.client
+      ? "No Google OAuth client yet: add yours under Keys & tokens → Google accounts, connect an account, then make a grant there (+ Add token, service Google). "
+      : !g.accounts ? "No Google account connected yet: connect one under Keys & tokens → Google accounts, then make a grant there (+ Add token, service Google). "
+        : "No grants yet: make one under Keys & tokens (Add token → Google grant). ");
+    const toPool = el("button", { type: "button", className: "btn", textContent: "Keys & tokens" });
+    toPool.addEventListener("click", () => showPage("pool"));
+    box.append(p, el("div", { className: "row" }, toPool),
+      el("p", { className: "hint", textContent: "Your answers here are kept while you do that; come back with the guided setup button. Or skip this: grants can be added in the Access tab later." }));
+  }
+  guideModelChanged();
+  guideChatChanged();
+  showGuideStep(guide.step);
+}
+
+function guideDirPlaceholder() {
+  const name = gEl.name.value.trim() || "<name>";
+  $("#guide-dir").placeholder = `${guide.status?.projects || "~/projects"}/${name}`.replace(/^\/home\/[^/]+/, "~");
+}
+gEl.name.addEventListener("input", guideDirPlaceholder);
+
+function guideModelChanged() {
+  const kind = gEl.llm_kind.value;
+  for (const lab of $$("[data-llm]", gf)) lab.hidden = !lab.dataset.llm.split(" ").includes(kind);
+  const [ph, hint] = MODEL_HINT[kind] || ["", ""];
+  $("#guide-model").placeholder = ph;
+  $("#guide-model-hint").textContent = hint;
+}
+$$('input[name="llm_kind"]', gf).forEach((r) => r.addEventListener("change", guideModelChanged));
+$("#guide-llm-pool").addEventListener("change", () => (gEl.llm_kind.value = "pool"));
+
+const chatPicked = () => Object.keys(CHAT_SERVICES).filter((p) => gEl[`chat_${p}`].checked);
+function guideChatChanged() {
+  for (const box of $$(".guide-chat", gf)) $(".guide-chat-body", box).hidden = !gEl[`chat_${box.dataset.platform}`].checked;
+  $("#guide-gw-wrap").hidden = !chatPicked().length;
+}
+$$('.guide-chat input[type="checkbox"]', gf).forEach((c) => c.addEventListener("change", guideChatChanged));
+
+function showGuideStep(i) {
+  guide.step = i;
+  const step = GUIDE_STEPS[i];
+  for (const sec of $$(".guide-step", gf)) sec.hidden = sec.dataset.step !== step;
+  $("#guide-steps").replaceChildren(...GUIDE_STEPS.map((s, j) => {
+    const title = $(`.guide-step[data-step="${s}"]`).dataset.title;
+    const b = el("button", { type: "button", textContent: `${j + 1}. ${title}`, disabled: j > i || !!guide.run?.done });
+    b.addEventListener("click", () => { guideMsg(""); showGuideStep(j); });
+    return el("li", { className: j < i ? "done" : j === i ? "current" : "" }, b);
+  }));
+  const running = !!guide.run?.busy;
+  $("#guide-back").hidden = i === 0 || !!guide.run?.done;
+  $("#guide-back").disabled = running;
+  $("#guide-next").hidden = !!guide.run?.done;
+  $("#guide-next").disabled = running;
+  $("#guide-next").textContent = step !== "review" ? "Next" : guide.run?.failed ? "Try again" : "Create";
+  $("#guide-open").hidden = !guide.run?.done;
+  if (step === "network") guidePrefillAllow();
+  if (step === "review") guideSummary();
+}
+
+// The keyless server (and an https:// one with a key) must be on the allowlist;
+// an http:// one with a key goes through the bridge instead
+function guidePrefillAllow() {
+  const kind = gEl.llm_kind.value;
+  const url = gEl.llm_url.value.trim();
+  if (!(kind === "keyless" || (kind === "custom" && url.startsWith("https://")))) return;
+  let entry;
+  try {
+    const u = new URL(url);
+    entry = u.port ? `${u.hostname}:${u.port}` : u.hostname;
+  } catch { return; }
+  const have = lines(gEl.allow.value);
+  if (!have.includes(entry)) gEl.allow.value = [...have, entry].join("\n");
+}
+
+function guideValidate(step) {
+  const v = (n) => gEl[n].value.trim();
+  if (step === "where") {
+    const name = v("name");
+    if (!/^[a-z0-9][a-z0-9-]{0,29}$/.test(name)) return "Name: lowercase letters, digits and dashes (up to 30).";
+    if (state.workspaces.some((w) => w.name === name) && guide.run?.name !== name) return `There's already a workspace called ${name}.`;
+    if (!gf.querySelector('input[name="kind"]:checked:not(:disabled)'))
+      return "Neither kind can run on this host yet: see what's missing above.";
+  }
+  if (step === "model") {
+    const kind = gEl.llm_kind.value;
+    if (kind === "pool" && !v("llm_pool")) return "Pick a key from the pool.";
+    if (["custom", "keyless"].includes(kind)) {
+      try {
+        if (!/^https?:$/.test(new URL(v("llm_url")).protocol)) throw new Error();
+      } catch { return "Server URL: http:// or https://, e.g. http://192.168.1.20:11434/v1"; }
+    }
+    if (["openrouter", "openai", "custom"].includes(kind) && !v("llm_key")) return "Paste the API key.";
+    if (!v("model")) return "Model: the model name to use (see the hint below it).";
+  }
+  if (step === "chat") {
+    for (const p of chatPicked()) {
+      for (const service of CHAT_SERVICES[p]) {
+        if (!gEl[`tok_${service}`].value && !gEl[`tok_${service}_new`].value.trim())
+          return `${SERVICE_NAME[service]}: paste its token.`;
+      }
+      if (!lines(v(`users_${p}`)).length)
+        return `${p[0].toUpperCase() + p.slice(1)}: list at least one user ID. Hermes refuses everyone not listed.`;
+    }
+  }
+  return "";
+}
+
+function guideSummary() {
+  const v = (n) => gEl[n].value.trim();
+  const kind = gEl.kind.value;
+  const llm = gEl.llm_kind.value;
+  const provider = llm === "pool" ? `${v("llm_pool")} (from the pool)` : llm === "keyless" ? `${v("llm_url")} (no key)`
+    : llm === "custom" ? `${v("llm_url")}, with its key` : SERVICE_NAME[llm];
+  const chats = chatPicked();
+  const google = $$('input[name="google"]:checked', gf).map((i) => i.value);
+  const allow = lines(v("allow"));
+  const item = (k, val) => el("li", {}, el("strong", { textContent: `${k}: ` }), val);
+  $("#guide-summary").replaceChildren(
+    item("Workspace", `${v("name")}, ${kind === "microvm" ? "microVM" : "sandbox"}, folder ${v("dir") || $("#guide-dir").placeholder}`),
+    item("Model", `${v("model")} via ${provider}`),
+    item("Chat", chats.length ? chats.map((p) => `${p} (users ${lines(v(`users_${p}`)).join(", ")})`).join("; ") : "none (terminal only)"),
+    item("Google", google.length ? google.join(", ") : "none"),
+    item("Network", `LLM provider APIs${chats.length ? ", the chat platforms" : ""}${allow.length ? `, ${allow.join(", ")}` : ""}`));
+  guideChatChanged();
+}
+
+gf.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const step = GUIDE_STEPS[guide.step];
+  const problem = guideValidate(step);
+  if (problem) { guideMsg(problem, true); return; }
+  guideMsg("");
+  if (step !== "review") { showGuideStep(guide.step + 1); return; }
+  await guideCreate();
 });
+$("#guide-back").addEventListener("click", () => { guideMsg(""); showGuideStep(Math.max(0, guide.step - 1)); });
+$("#guide-open").addEventListener("click", () => {
+  const name = guide.run.name;
+  resetGuide();
+  select(name);
+  selectTab("claude");
+});
+$("#empty-guide").addEventListener("click", () => showPage("guide"));
 
-if (state.view in PAGE_LOAD) PAGE_LOAD[state.view]();
-refresh();
-setInterval(refresh, 4000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+function resetGuide() {
+  gf.reset();
+  guide.run = null;
+  guide.step = 0;
+  $("#guide-progress").replaceChildren();
+  guideMsg("");
+}
+
+async function guideCreate() {
+  const v = (n) => gEl[n].value.trim();
+  const name = v("name");
+  if (guide.run && guide.run.name !== name) guide.run = null;      // renamed after a failed try: start over
+  const run = guide.run ||= { name, tokens: {}, done: false };
+  run.busy = true;
+  run.failed = false;
+  const kind = gEl.kind.value;
+  const llmKind = gEl.llm_kind.value;
+  const chats = chatPicked();
+  const taken = new Set([...guide.pool.tokens.map((t) => t.id), ...Object.values(run.tokens)]);
+
+  // New keys and tokens for the pool: [what, service, secret, extra]
+  const newTokens = [];
+  if (["openrouter", "openai", "custom"].includes(llmKind)) newTokens.push(["llm", llmKind, v("llm_key")]);
+  for (const p of chats) {
+    for (const service of CHAT_SERVICES[p]) {
+      if (!gEl[`tok_${service}`].value) newTokens.push([service, service, v(`tok_${service}_new`)]);
+    }
+  }
+  const tasks = [[`Create the workspace and start its ${kind === "microvm" ? "VM (the first start copies its image: minutes)" : "container"}`,
+    async () => { if (!run.ws) { await api("POST", "workspaces", { name, dir: v("dir") || undefined, kind, agent: "hermes" }); run.ws = true; } }]];
+  for (const [what, service, secret] of newTokens) {
+    tasks.push([`Add the ${SERVICE_NAME[service]} ${what === "llm" ? "key" : "token"} to the pool`, async () => {
+      if (run.tokens[what]) return;
+      const id = freeTokenId(`${name}-${what === "llm" ? (service === "custom" ? "llm" : service) : service}`, taken);
+      await api("POST", "pool/tokens", { id, service, secret,
+        custom: service === "custom" ? { upstream: v("llm_url"), header: "Authorization", format: "Bearer {}", env_var: envFromId(id) } : undefined });
+      run.tokens[what] = id;
+    }]);
+  }
+  tasks.push(["Give it the model, chat and Google access, and the network allowlist", async () => {
+    const { policy: pol } = await api("GET", wsPath(name, "/policy"));
+    const llm = llmKind === "pool" ? v("llm_pool") : llmKind === "keyless" ? "" : run.tokens.llm;
+    const tokens = new Set(pol.tokens);
+    if (llm) tokens.add(llm);
+    for (const p of chats) for (const service of CHAT_SERVICES[p]) tokens.add(gEl[`tok_${service}`].value || run.tokens[service]);
+    for (const i of $$('input[name="google"]:checked', gf)) tokens.add(i.value);
+    pol.tokens = [...tokens];
+    pol.hermes = { llm, base_url: llmKind === "keyless" ? v("llm_url") : "", model: v("model"),
+      allowed_users: Object.fromEntries(Object.keys(CHAT_SERVICES).map((p) => [p, chats.includes(p) ? lines(v(`users_${p}`)).join(",") : ""])) };
+    pol.network.allow = [...new Set([...pol.network.allow, ...lines(v("allow"))])];
+    await api("PUT", wsPath(name, "/policy"), pol);
+  }]);
+  if (gEl.start.checked) {
+    tasks.push([kind === "microvm" ? "Start Hermes (in a new VM it installs first: a few minutes)" : "Start Hermes",
+      async () => { if (!run.started) { await api("POST", wsPath(name, "/claude/start")); run.started = true; } }]);
+  }
+  if (chats.length && gEl.gateway.checked) {
+    tasks.push(["Start the chat gateway",
+      async () => { if (!run.gateway) { await api("POST", wsPath(name, "/gateway/start")); run.gateway = true; } }]);
+  }
+
+  const items = tasks.map(([label]) => el("li", { textContent: label }));
+  $("#guide-progress").replaceChildren(...items);
+  showGuideStep(guide.step);
+  guideMsg("Working…");
+  for (const [i, [, fn]] of tasks.entries()) {
+    items[i].className = "busy";
+    try {
+      await fn();
+      items[i].className = "ok";
+    } catch (e) {
+      items[i].className = "bad";
+      items[i].append(el("div", { className: "muted", textContent: e.message }));
+      run.busy = false;
+      run.failed = true;
+      guideMsg("That step failed: fix it (Back changes your answers), then Try again; done steps aren't repeated.", true);
+      showGuideStep(guide.step);
+      await refresh();
+      return;
+    }
+  }
+  run.busy = false;
+  run.done = true;
+  showGuideStep(guide.step);
+  guideMsg(`${name} is set up.${chats.length ? " Message your bot to try it." : ""}`);
+  await refresh();
+}
+
+// ------------------------------------------------------------------ a Hermes workspace's setup checklist
+
+const setupHidden = (name) => { try { return localStorage.getItem(`setup-hidden:${name}`) === "1"; } catch { return false; } };
+
+function renderSetup(w) {
+  const box = $("#d-setup");
+  const s = w?.setup;
+  if (!w || w.agent !== "hermes" || !s || setupHidden(w.name)) { box.hidden = true; return; }
+  const gw = w.gateway === "unknown" ? gatewayState[w.name] : w.gateway;
+  const access = () => selectTab("access");
+  // [done, text, action label, action]
+  const items = [
+    [s.model && !!s.modelName, s.model && s.modelName ? `Model: ${s.modelName}` : "Choose its model provider and model", "Access tab", access],
+    [w.claude === "running", "Start Hermes", "Start", "claude/start"],
+    ...s.chat.map((p) => {
+      const name = p[0].toUpperCase() + p.slice(1);
+      return s.allowed.includes(p) ? [true, `${name}: allowed users set`]
+        : [false, `${name}: list who may talk to the bot (Hermes refuses everyone until you do)`, "Access tab", access];
+    }),
+  ];
+  if (s.chat.length) items.push([gw === "running", `Start the chat gateway (${s.chat.join(", ")})`, "Start", "gateway/start"]);
+  if (items.every(([done]) => done)) { box.hidden = true; return; }
+  box.hidden = false;
+  const hide = el("button", { type: "button", className: "btn ghost", textContent: "Hide" });
+  hide.addEventListener("click", () => {
+    try { localStorage.setItem(`setup-hidden:${w.name}`, "1"); } catch { /* shown again next time */ }
+    box.hidden = true;
+  });
+  box.replaceChildren(
+    el("div", { className: "setup-head" }, el("strong", { textContent: "Finish setting up Hermes" }), hide),
+    el("ul", {}, ...items.map(([done, text, label, action]) => {
+      const li = el("li", { className: done ? "ok" : "" }, el("span", { textContent: text }));
+      if (!done) {
+        const b = el("button", { type: "button", className: "btn", textContent: label });
+        if (typeof action === "string") b.dataset.act = action;
+        else b.addEventListener("click", action);
+        li.append(b);
+      }
+      return li;
+    })));
+}
 
 // ------------------------------------------------------------------ sharing
 
@@ -2545,3 +3213,18 @@ $("#sr-check").addEventListener("click", async () => {
     srMsg(r.ok ? `Works: ${r.url} reached this host through the relay.` : r.error, !r.ok);
   } catch (e) { srMsg(e.message, true); }
 });
+
+// ------------------------------------------------------------------ boot (keep last: it uses everything above)
+
+window.addEventListener("hashchange", () => {
+  const view = VIEW_OF_HASH[location.hash];
+  if (view) return state.view !== view && showPage(view);
+  const name = decodeURIComponent(location.hash.slice(1));
+  if (name && (name !== state.selected || state.view !== "ws")) select(name);
+});
+
+if (state.view in PAGE_LOAD) PAGE_LOAD[state.view]();
+googleReturn();
+refresh();
+setInterval(refresh, 4000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });

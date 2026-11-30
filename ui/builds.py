@@ -817,7 +817,7 @@ def remove_workspace(ws: str):
 
 # ---------------------------------------------------------------- MCP
 # Streamable HTTP, JSON responses only (no SSE, no sessions): enough for
-# Claude Code. The bridge has already checked the workspace's key.
+# Claude Code and Hermes. The bridge has already checked the workspace's key.
 
 INSTRUCTIONS = (
     "Builds and tests Apple apps (iOS, macOS) with Xcode on a Mac build worker, each job in a fresh macOS "

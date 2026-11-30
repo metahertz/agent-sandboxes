@@ -8,6 +8,7 @@ the connections open through it); the UI warns when the two differ.
 
 import ctypes
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -50,7 +51,7 @@ MAX_TAGS = 8
 DOMAIN_RE = re.compile(r"^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$")
 MAX_HEAD = 64 * 1024
 PROXYD_SOURCES = [Path(__file__).resolve(), Path(__file__).resolve().with_name("proxyd.py"),
-                  Path(__file__).resolve().with_name("builds.py")]
+                  Path(__file__).resolve().with_name("gbroker.py"), Path(__file__).resolve().with_name("builds.py")]
 
 DEFAULT_POLICY = {"ssh_keys": [], "tokens": [], "claude_md": False, "vm_browser": False,
                   "builds": False,      # Apple builds: the aio-builds MCP server (ui/builds.py)
@@ -58,7 +59,15 @@ DEFAULT_POLICY = {"ssh_keys": [], "tokens": [], "claude_md": False, "vm_browser"
                   "tags": [],           # sidebar groups; the UI's only, nothing is enforced by them
                   "network": {"mode": "claude-code", "allow": [], "deny": [], "container": "open", "listen": []},
                   "limits": {"memory": "", "pids": 0, "cpus": 0, "disk": "",
-                             "browser_memory": "", "browser_cpus": 0}}
+                             "browser_memory": "", "browser_cpus": 0},
+                  # Hermes workspaces: its model provider (a pool token's route, or a URL
+                  # the allowlist lets through) and model; who may talk to its gateway
+                  # on each chat platform (user IDs; Hermes refuses everyone else)
+                  "hermes": {"llm": "", "base_url": "", "model": "",
+                             "allowed_users": {"telegram": "", "discord": "", "slack": ""}}}
+# Hermes' environment variable for each platform's allowed users
+HERMES_ALLOWED_ENV = {"telegram": "TELEGRAM_ALLOWED_USERS", "discord": "DISCORD_ALLOWED_USERS",
+                      "slack": "SLACK_ALLOWED_USERS"}
 
 
 def die_with_parent():
@@ -112,6 +121,12 @@ def load_policy(name: str) -> dict:
             i if k == "ssh_keys" else f"{i}.json").is_file()]
     pol["network"].update(saved.get("network", {}))
     pol["limits"].update(saved.get("limits", {}))
+    allowed = pol["hermes"]["allowed_users"]
+    pol["hermes"].update(saved.get("hermes", {}))
+    pol["hermes"]["allowed_users"] = {**allowed, **{k: v for k, v in (pol["hermes"].get("allowed_users") or {}).items()
+                                                    if k in allowed and isinstance(v, str)}}
+    if pol["hermes"]["llm"] not in pol["tokens"]:
+        pol["hermes"]["llm"] = ""
     pol["claude_md"] = saved.get("claude_md") is True
     pol["vm_browser"] = saved.get("vm_browser") is True
     pol["builds"] = saved.get("builds") is True
@@ -159,6 +174,57 @@ def parse_net_entry(x: str, what: str, ports_ok: bool) -> tuple[str, int, int]:
     return host, lo, hi
 
 
+# Tokens the proxy service swaps in itself (not nono): ones a client also sends
+# inside WebSocket messages (Discord's gateway IDENTIFY), or several on one host
+# (Slack's bot and app tokens). For their hosts, the workspace's port filter
+# terminates TLS with the workspace's proxy CA and replaces the placeholder in
+# request headers and in the client's WebSocket frames (ui/proxyd.py).
+PLACEHOLDER_KEY = SECRETS / "placeholder.key"
+
+
+def substituted(meta: dict | None) -> bool:
+    return bool(meta and meta.get("substitute_hosts"))
+
+
+def token_placeholder(name: str, tid: str) -> str:
+    """The workspace's stand-in for a substituted token: as long as the real
+    one, with its prefix (xoxb-…), so swapping it changes no lengths (binary
+    WebSocket frames, Content-Length) and clients that check the prefix accept it."""
+    real = (TOKEN_POOL / tid).read_text().strip()
+    try:
+        key = PLACEHOLDER_KEY.read_bytes()
+    except FileNotFoundError:
+        try:
+            fd = os.open(PLACEHOLDER_KEY, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(os.urandom(32))
+        except FileExistsError:
+            pass
+        key = PLACEHOLDER_KEY.read_bytes()
+    prefix = (re.match(r"^[A-Za-z]{2,8}-", real) or [""])[0]
+    fill, i = "", 0
+    while len(prefix) + len(fill) < len(real):     # add_token: at least 20 characters
+        fill += hmac.new(key, f"{name}:{tid}:{i}".encode(), hashlib.sha256).hexdigest()
+        i += 1
+    return (prefix + "aio" + fill)[:len(real)]
+
+
+def substitutions(name: str, pol: dict | None = None) -> list[tuple[str, bytes, bytes]]:
+    """(host pattern, placeholder, real token) for the workspace's substituted tokens."""
+    out = []
+    for tid in (pol or load_policy(name))["tokens"]:
+        meta = token_meta(tid)
+        if substituted(meta):
+            try:
+                real = (TOKEN_POOL / tid).read_text().strip().encode()
+                ph = token_placeholder(name, tid).encode()
+            except OSError:
+                continue
+            if len(ph) == len(real):
+                out += [(h, ph, real) for h in meta["substitute_hosts"]]
+    return out
+
+
 def token_meta(tid: str) -> dict | None:
     if not ITEM_RE.match(tid):
         return None
@@ -198,6 +264,14 @@ def set_archived(name: str, on: bool):
     st = path.stat()
     os.chown(tmp, -1, st.st_gid)
     os.replace(tmp, path)
+AGENTS = {"claude": "Claude Code", "hermes": "Hermes"}
+
+
+def ws_agent(ws: dict[str, str] | None) -> str:
+    """Which agent the workspace runs (WS_AGENT; workspaces made before there
+    was a choice run Claude)."""
+    agent = (ws or {}).get("WS_AGENT", "claude")
+    return agent if agent in AGENTS else "claude"
 
 
 def vm_cid(ws: dict[str, str]) -> int:

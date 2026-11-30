@@ -82,7 +82,10 @@ flowchart LR
 | `ui/common.py` | Paths, workspace / policy files and network helpers both services use |
 | `bin/sandbox-ui` | UI launcher (systemd `ExecStart`) |
 | `bin/sandbox-ui-cert` | Private, name-constrained CA + server cert in `ui/tls/` |
-| `bin/claude-in <name>` | Claude Code inside nono for one workspace (prepares agent + profile); nono's log goes to `monitoring/data/nono-logs/<name>.log`, outside the sandbox |
+| `bin/claude-in <name>` | The workspace's agent (Claude Code or Hermes) inside nono, or in its VM (prepares agent + profile); `--gateway` starts Hermes' gateway service; nono's log goes to `monitoring/data/nono-logs/<name>.log`, outside the sandbox |
+| `bin/install-hermes`, `hermes.lock`, `opt/hermes/` ✱ | Hermes for sandbox-kind Hermes workspaces: the pinned release, installed read-only for the sandboxes |
+| `ui/gbroker.py`, `bin/google-token` | Google grants: presets, OAuth, the bridge's per-message checks; the access-token helper nono's proxy runs |
+| `secrets/google/` ✱ | Your OAuth client, connected accounts' refresh tokens, cached access tokens (0600; never readable inside nono) |
 | `ui/builds.py`, `buildhost/aio-buildd`, `buildhost/aio-build-worker` | Apple builds: the UI's side (submit, monitor, the aio-builds MCP server); the git build host's only command; the Mac worker |
 | `bin/install-buildhost`, `buildhost/install-worker` | Set up a build host (user `aiogit`, `/usr/local/lib/agent-sandboxes/aio-buildd`); set up a Mac worker (`~/.aio-build`, a LaunchAgent) |
 | `secrets/builds/` ✱ | The UI's build host key, address and `known_hosts`; each workspace's MCP key; clean mirrors the jobs are pushed from; `workers.json`, the workers' ssh keys as added here (they vouch for the workers' seal keys) |
@@ -92,7 +95,7 @@ flowchart LR
 | `compose.workspace.yaml` | Container template (compose project `aio-<name>`) |
 | `bin/microvm`, `bin/microvm-image`, `microvm/guest/` | MicroVM workspaces: start / stop / ssh a VM (systemd `--user` unit `aio-vm-<name>`); build the base image; the guest's own scripts and units |
 | `vm/base/` ✱, `vm/<name>/` ✱ | The base image; each VM's disk, kernel, ssh key, config disk, QEMU's nono profile, console log |
-| `nono/claude-browser.jsonc` → `~/.config/nono/profiles/` | nono profile |
+| `nono/claude-browser.jsonc`, `nono/hermes-sandbox.jsonc` → `~/.config/nono/profiles/` | nono profiles (Claude's, Hermes') |
 | `nono/aio-env.sh` → `~/.config/nono/hooks/` | nono hook: gives Claude its sandbox port/key |
 | `systemd/agent-sandboxes-ui.service`, `agent-sandboxes-proxy.service` → `/etc/systemd/system/` | Service units (the UI `Wants=` the proxies) |
 | `$XDG_RUNTIME_DIR/agent-sandboxes/proxyd.sock` ✱ | The proxy service's control socket (UI and exporter only) |
@@ -101,7 +104,7 @@ flowchart LR
 | `workspaces/<name>.env` ✱ | Per-workspace folder, port, API key |
 | `workspaces/<name>.policy.json` ✱, `.profile.json` ✱ | Access settings; nono profile last used to start Claude |
 | `secrets/ssh/`, `secrets/tokens/` ✱ | Key / token pool (0600; never readable inside nono) |
-| `state/<name>/` ✱ | Workspace `ssh_config` and `known_hosts` (Claude-writable) |
+| `state/<name>/` ✱ | Workspace `ssh_config` and `known_hosts` (agent-writable); a Hermes workspace's `HERMES_HOME` (`hermes/`) |
 | `$XDG_RUNTIME_DIR/agent-sandboxes/<name>/agent.sock` ✱ | Workspace ssh-agent |
 | `ui/token` ✱, `ui/tls/` ✱, `ui/extra-hostnames` ✱ | Break-glass login token, TLS keys, extra DNS names |
 | `ui/passkeys.json` ✱, `ui/sessions.json` ✱ | Registered passkeys (public keys); signed-in sessions |
@@ -129,6 +132,17 @@ Requires Linux with Landlock, Docker + compose, nono, tmux, python3 (3.11+), ope
 Claude Code; `smbclient` and `zstd` for backups. Paths assume a clone at `~/agent-sandboxes` and the unit's user `metahertz`
 (uid 1000); edit the unit and `nono/claude-browser.jsonc` hook path otherwise.
 
+On a fresh Ubuntu host (24.04+), `bin/install-host` does all of the below for the user that
+runs it (another name than `metahertz` is fine: it renders the units and the nono profile for
+that user and clone with `bin/render-host-file`, and `bin/update-host` keeps them that way).
+Run it from a clone elsewhere over SSH, e.g. for a test machine on a branch:
+
+```bash
+bin/install-host --ssh you@test-host --branch hermes-agents --hermes   # --microvm, --no-claude, --no-image
+```
+
+By hand:
+
 ```bash
 git clone https://github.com/metahertz/agent-sandboxes.git ~/agent-sandboxes && cd ~/agent-sandboxes
 
@@ -154,6 +168,15 @@ virtualisation and a CPU type that passes `vmx`/`svm` through), then
 sudo apt install qemu-system-x86 virtiofsd mmdebstrap
 sudo usermod -aG kvm $USER
 bin/microvm-image            # as you, from Ubuntu's archive: vm/base/, about 1.5 GB
+```
+
+For Hermes workspaces of the sandbox kind (optional), install the release pinned in
+`hermes.lock` into `opt/hermes/` (Hermes' own installer, at that commit; read-only inside the
+sandboxes), and nono's base profile for it:
+
+```bash
+cp nono/hermes-sandbox.jsonc ~/.config/nono/profiles/
+bin/install-hermes
 ```
 
 Then, on the machine you browse from, import `ui/tls/ca.crt` as a trusted CA (it's also
@@ -383,6 +406,136 @@ runs in a VM of its own, as `dev` with passwordless sudo and Docker, in `/projec
   agent's notes mark it as a real value. Names the sandbox sets itself (`PATH`,
   `HTTPS_PROXY`, `POOL_*`, `CLAUDE_*`, …) are refused. Values can't contain spaces, quotes,
   `$`, `#` or `\`, so every env file reads them the same way.
+- **Tokens in WebSockets (Discord, Slack):** nono swaps placeholders in HTTP requests, but
+  never in WebSocket messages, and Discord's gateway sends the bot token in its first
+  message (IDENTIFY). Slack's bot and app tokens share `slack.com`. So the proxy service
+  swaps these itself, in the workspace's port filter (`ui/proxyd.py`), which nono hands
+  the connections to (its `upstream_proxy`).
+  - For the token's hosts (`discord.com`, `*.discord.gg`, `slack.com`), the port filter
+    terminates TLS with a certificate from the workspace's proxy CA. Under nono, the CA
+    reaches the sandbox through `SSL_CERT_FILE`, which nono merges into its own bundle;
+    containers and VMs already trust it.
+  - It replaces the placeholder in the request head, and in the client's WebSocket frames.
+    It refuses `permessage-deflate`, so frames stay readable.
+  - The placeholder is as long as the token and keeps its prefix (`xoxb-…`), so no length
+    changes: Content-Length, binary frames.
+  - The sandbox sees only the placeholder. The real token is never sent to any other host.
+  - Slack's Socket Mode WebSocket hosts (`wss-primary.slack.com`) are allowed without
+    interception, since they carry a ticket, not the token.
+
+### Hermes workspaces
+
+A workspace runs either Claude Code or [Hermes Agent](https://github.com/NousResearch/hermes-agent)
+(Nous Research). You pick the agent when you create it, and it can't be changed later.
+
+**Guided setup:** *Set up a Hermes agent (guided)* in the sidebar walks through a first
+Hermes workspace in six steps:
+1. Name and kind, with what each kind still needs on this host.
+2. Its model: a pool key, or a new OpenRouter, OpenAI or OpenAI-compatible key, or a server
+   that needs no key.
+3. Chat (optional): Telegram, Discord or Slack, with where to get each token and your user
+   ID.
+4. Google grants (optional).
+5. Extra hosts for the allowlist.
+6. Create: makes the workspace, adds the keys to the pool, saves its access, and starts
+   Hermes and its gateway. If a step fails, *Try again* carries on from it.
+
+A Hermes workspace that isn't fully set up shows a checklist above its tabs (model, Hermes
+running, allowed users, gateway), with a button for each missing step; *Hide* dismisses it
+in that browser.
+
+Hermes gets the same isolation as Claude, in either kind:
+
+- **Files:** under nono, the project folder and its own `HERMES_HOME`
+  (`state/<name>/hermes`: memory, skills, sessions, its `.env`). The install in `opt/hermes`
+  is read-only. In a microVM, Hermes installs itself in the VM on first start (the hosts
+  that needs are always allowed for Hermes VMs).
+- **Network:** the workspace's allowlist. A new Hermes workspace starts with *minimal*
+  (LLM provider APIs only), because an agent that reads mail or chats with people on
+  Telegram is exposed to prompt injection, and every allowed host is a way out.
+- **Model:** the Access tab's *Hermes model* card. Either a pool token (OpenRouter, OpenAI,
+  or a custom OpenAI-compatible API such as your own server over `http://`, through the
+  bridge), of which Hermes sees only the placeholder. Or the URL of a server that needs no
+  key, which the allowlist must let through.
+- **Managed settings:** these are written to a Hermes *managed scope* (`HERMES_MANAGED_DIR`,
+  read-only in the sandbox). They win over Hermes' own `config.yaml` key by key: the model
+  and its route, the terminal backend (`local`: the agent's commands run in the same
+  sandbox), and the AIO container as the `aio-sandbox` MCP server (Hermes' browser). The
+  sandbox notes reach Hermes as `HERMES_EPHEMERAL_SYSTEM_PROMPT`, so the project's own
+  `AGENTS.md` is left alone.
+- **Gateway:** Hermes' messaging gateway (Telegram, Slack, …) runs as a service of its own
+  under the same profile and limits, from the toolbar's *Gateway* buttons:
+  `aio-hermes-gw-<name>` on the host, or `aio-hermes-gateway` in the VM. A VM's gateway
+  doesn't survive a VM restart; start it again. Its output is in the Logs tab. A
+  *Telegram Bot API* token in the pool sets up its Telegram channel: the bot token stays a
+  placeholder, which nono swaps into the Bot API's URL path (`/bot<token>/`). *Discord bot*
+  and *Slack bot / app* tokens work the same way for those channels, swapped by the proxy
+  service (see Keys & tokens: tokens in WebSockets).
+- **Who may talk to the bot:** the Access tab's allowed user IDs per platform. They are set
+  as `TELEGRAM_ALLOWED_USERS`, `DISCORD_ALLOWED_USERS` and `SLACK_ALLOWED_USERS` in Hermes'
+  environment by the host (its nono profile, or the VM's `proxy.env`), not in its `.env`,
+  so the agent can't widen them. Hermes refuses everyone else; with none listed, it
+  answers no one. There is no allow-everyone option. Restart the gateway to apply.
+- **Install and updates:** `bin/update-host` reinstalls Hermes when the pin in `hermes.lock`
+  changes. Hermes' own `hermes update` can't write the read-only install.
+
+### Google access (grants)
+
+A **Google grant** gives a workspace read access to Gmail or Calendar that is narrower than
+Google's OAuth scopes allow. It works for Claude workspaces too.
+
+1. **OAuth client, once.** Under *Keys & tokens → Google accounts → Your OAuth client*,
+   follow the steps. They link straight to the pages in Google Cloud Console:
+   - Enable the Gmail and/or Calendar API.
+   - Set up the consent screen (Google Auth Platform), then **publish** it. While it's
+     in *Testing*, Google ends the sign-in after 7 days. An unverified app gets a warning
+     before consent; go on through *Advanced*.
+   - Create a client, of the type the card says, and paste its downloaded JSON (or its
+     ID, secret and type).
+
+   It has to be your own client: Gmail read access is a *restricted* scope, so a client
+   shared by this project would need Google's verification and security assessment.
+2. **Connect an account.** Tick the access you'll want (`gmail.readonly`, `gmail.metadata`,
+   `calendar.readonly`) and click **Sign in with Google**. There are two ways back:
+   - **Redirect** (a *Web application* client): Google sends you back to this page, at
+     `https://<the UI's name>/oauth/google/callback`, which must be one of the client's
+     authorized redirect URIs. The card shows the exact address, with a Copy button.
+     Google accepts it only for a name under a public top-level domain (it needn't resolve
+     on the internet: a public-domain name in your local DNS is fine), or `localhost`, and
+     only over HTTPS. The session cookie is `SameSite=Strict`, so it doesn't come along on
+     the way back from Google; the callback reloads itself once from this site, and then
+     it does.
+   - **Paste-back** (a *Desktop app* client), for a UI opened by IP address or a local
+     name: the browser lands on an address that doesn't load (`http://127.0.0.1:1/?…`);
+     paste it into the card.
+
+   The card says which way applies to the address you opened it at. The refresh token
+   stays in `secrets/google/` and never enters a sandbox.
+3. **Create a grant.** Under *Keys & tokens*, add a token of service *Google* with an
+   account and a preset, then tick it for workspaces like any token. The presets:
+
+   | Preset | What the workspace can do |
+   |---|---|
+   | Gmail: read messages and threads | GET messages, threads, labels and the profile. No send, drafts, modify, trash, settings, history or attachments. |
+   | Gmail: headers only | The same through the `gmail.metadata` scope: no bodies, no search. |
+   | Gmail: read one label only | As *read*, limited to one label. Lists and searches are narrowed to it, and a message or thread is fetched only if it carries the label (every message of the thread). |
+   | Calendar: read events | GET the calendar list and events. |
+
+Inside the sandbox the agent sees a placeholder (`$GMAIL_<GRANT>_TOKEN`) and
+`$POOL_<GRANT>_BASE_URL`. nono's proxy does the rest:
+
+- It gets an access token from `bin/google-token`, which runs outside the sandbox as a
+  `cmd://` credential, cached for 45 minutes.
+- It injects that token, and refuses with 403 anything the preset's method and path rules
+  (`endpoint_rules`, default-deny) don't allow.
+- The *one label* preset also goes through the proxy service's bridge (`ui/gbroker.py`).
+  The bridge narrows queries, asks Google for a message's labels before fetching it, and
+  sends the request on over verified TLS.
+
+Each of the bridge's decisions is logged to `monitoring/data/google-broker.log` (grant,
+method, path, allow/deny; no tokens or query values). Google's API hosts are never added to
+the allowlist, so a token the agent finds elsewhere is no use to it. *Disconnect* revokes
+the account at Google and removes its grants from every workspace.
 
 ### Apple builds
 
@@ -907,4 +1060,10 @@ telemetry's `workspace` label is set by the sandbox, so a workspace could mislab
 own Claude metrics (nono and container data are labelled outside it); Alloy has the
 Docker socket (root-equivalent, as any container monitor does); imported history lands in
 that shared `~/.claude` too; upload and workspace SSH keys log in as this account (their
-forced command is the boundary), and an upload key can fill the disk.
+forced command is the boundary), and an upload key can fill the disk. Substituted tokens
+(Discord, Slack) are swapped only within one WebSocket frame: a client that split a
+placeholder across fragments would send it unswapped (and the request would fail), and the
+server's frames pass through unread. Mail and chat messages are untrusted input to the
+agent, so keep a Hermes workspace's allowlist narrow. Google grants' presets are per request:
+the one-label preset checks each message, but the others let the agent read everything the
+preset covers.
