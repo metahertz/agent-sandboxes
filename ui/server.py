@@ -59,6 +59,7 @@ from common import (CONTAINER_PROXY_PORT, CONTAINER_PROXY_SECRETS, DEFAULT_POLIC
                     VM_RELAY_PORT, VM_ROOT,
                     AGENTS, HERMES_ALLOWED_ENV, WS_ROOT, all_ws, container_ca_paths, container_filtered, container_net,
                     container_password_path, container_profile_path, die_with_parent, egress_port, is_archived,
+                    is_dormant, hermes_off, features, FEATURES_ENV,
                     is_microvm, load_policy, load_ws, parse_net_entry, policy_path, proxyd_source_version, read_env,
                     set_archived, substituted, token_meta, token_placeholder, vm_browser, vm_cid, ws_agent)
 import auth  # noqa: E402
@@ -325,14 +326,14 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
         if share:                          # the share listener: guest routes only, never the UI
             await handle_share(req, reader, writer)
         elif sandbox is not None:            # connection arrived on a sandbox port
-            if req.hostname in UI_HOSTNAMES and (ws := load_ws(sandbox)) and not is_archived(ws):
+            if req.hostname in UI_HOSTNAMES and (ws := load_ws(sandbox)) and not is_dormant(ws):
                 await handle_proxy(req, sandbox, reader, writer)
             else:
                 await respond(writer, 421, "Unknown host\n")
         elif req.hostname in UI_HOSTNAMES:
             await handle_ui(req, reader, writer)
         elif (m := re.fullmatch(r"([a-z0-9-]+)\.localhost", req.hostname)) and (ws := load_ws(m[1])) \
-                and not is_archived(ws):
+                and not is_dormant(ws):
             await handle_proxy(req, m[1], reader, writer)
         else:
             await respond(writer, 421, "Unknown host\n")
@@ -525,6 +526,8 @@ async def api(req: Request, w):
     if parts == ["host"] and m == "GET":
         return await send_json(w, await host_status())
     if parts == ["setup", "hermes"] and m == "GET":
+        if not features()["hermes"]:
+            return await send_json(w, {"error": "Hermes is switched off (Settings → Hermes agents)"}, 409)
         return await send_json(w, hermes_setup_status())
     if parts and parts[0] == "auth":
         return await auth_api(req, parts[1:], w)
@@ -558,6 +561,9 @@ async def api(req: Request, w):
         return await archive_api(ws, action == ["archive"], w)
     if is_archived(ws) and m != "GET" and not (action == [] and m == "DELETE") and action != ["tags"]:
         return await send_json(w, {"error": f"'{name}' is archived: unarchive it first"}, 409)
+    if hermes_off(ws) and m != "GET" and not (action == [] and m == "DELETE") and action != ["tags"]:
+        return await send_json(w, {"error": f"Hermes is switched off (Settings → Hermes agents): '{name}' "
+                                            "stays stopped until it's on again"}, 409)
     if action[:1] == ["builds"]:
         return await builds_ws_api(ws, req, action[1:], w)
     if action == ["shares"]:
@@ -639,37 +645,82 @@ async def api(req: Request, w):
     await respond(w, 404, "Not found\n")
 
 
+async def suspend_ws(ws: dict[str, str]) -> tuple[str | None, int]:
+    """Stop everything the workspace runs (its agent and Hermes' gateway, its
+    ssh-agent, the container or VM, its listener) and revoke its share links;
+    every file stays. Returns an error (or None) and how many shares were
+    revoked. The caller syncs the proxies once it's marked dormant."""
+    name = ws["WS_NAME"]
+    await run(*TMUX, "kill-session", "-t", f"cl-{name}")
+    await gateway_stop(ws)
+    if is_microvm(ws):
+        rc, out, err = await run(str(MICROVM), "stop", name, timeout=90)
+    else:
+        rc, out, err = await run(*compose(ws, "stop"))
+    if rc != 0:
+        return f"Stopping it failed: {(err or out).strip()[-500:]}", 0
+    kill_agent(name)
+    revoked = shares.revoke_workspace(name)
+    close_sandbox_listener(name)
+    return None, revoked
+
+
 async def archive_api(ws: dict[str, str], on: bool, w):
-    """Archive: stop everything the workspace runs (its agent and Hermes'
-    gateway, its ssh-agent, the container or VM, its listener and proxies) and
-    keep every file: the project folder (still backed up), the stopped container
-    or the VM's disk, its access settings. Its share links are revoked.
+    """Archive: suspend_ws, and keep it so: the project folder (still backed
+    up), the stopped container or the VM's disk, its access settings stay.
     Unarchive makes it startable again."""
     name = ws["WS_NAME"]
     if on == is_archived(ws):
         return await send_json(w, {"ok": True, "archived": on})
     if on:
-        await run(*TMUX, "kill-session", "-t", f"cl-{name}")
-        await gateway_stop(ws)
-        if is_microvm(ws):
-            rc, out, err = await run(str(MICROVM), "stop", name, timeout=90)
-        else:
-            rc, out, err = await run(*compose(ws, "stop"))
-        if rc != 0:
-            return await send_json(w, {"error": f"Stopping it failed: {(err or out).strip()[-500:]}"}, 500)
-        kill_agent(name)
-        revoked = shares.revoke_workspace(name)
+        err, revoked = await suspend_ws(ws)
+        if err:
+            return await send_json(w, {"error": err}, 500)
         set_archived(name, True)
-        close_sandbox_listener(name)
         notes = await sync_proxies()
         print(f"archived workspace {name}", flush=True)
         return await send_json(w, {"ok": True, "archived": True, "revoked": revoked, "notes": notes})
     set_archived(name, False)
     ws = load_ws(name)
-    notes = [e] if (e := await open_sandbox_listener(ws)) else []
-    notes += await sync_proxies(name)
+    notes = []
+    if not is_dormant(ws):          # a Hermes one stays stopped while Hermes is off
+        notes = [e] if (e := await open_sandbox_listener(ws)) else []
+        notes += await sync_proxies(name)
     print(f"unarchived workspace {name}", flush=True)
     return await send_json(w, {"ok": True, "archived": False, "notes": notes})
+
+
+async def features_api(req: Request, w):
+    """Settings → Hermes agents. Off: every Hermes workspace is suspended
+    (as if archived, without the mark) and none can be made; on: they're
+    startable again. Nothing is uninstalled or deleted."""
+    hermes_ws = [ws for ws in all_ws() if ws_agent(ws) == "hermes"]
+    if req.method == "PUT":
+        try:
+            on = json.loads(req.body or b"{}").get("hermes")
+        except json.JSONDecodeError:
+            on = None
+        if not isinstance(on, bool):
+            return await send_json(w, {"error": "hermes: true or false"}, 400)
+        notes, revoked = [], 0
+        if on != features()["hermes"]:
+            private_write(FEATURES_ENV, f"HERMES={int(on)}\n")
+            for ws in hermes_ws:
+                if is_archived(ws):
+                    continue
+                if on:
+                    if e := await open_sandbox_listener(ws):
+                        notes.append(e)
+                else:
+                    err, gone = await suspend_ws(ws)
+                    revoked += gone
+                    if err:
+                        notes.append(f"{ws['WS_NAME']}: {err}")
+            notes += await sync_proxies()
+            print(f"Hermes switched {'on' if on else 'off'}", flush=True)
+        return await send_json(w, {"hermes": features()["hermes"], "workspaces": [ws["WS_NAME"] for ws in hermes_ws],
+                                   "notes": notes, "revoked": revoked})
+    return await send_json(w, {"hermes": features()["hermes"], "workspaces": [ws["WS_NAME"] for ws in hermes_ws]})
 
 
 async def vm_api(ws: dict[str, str], action: list[str], m: str, w):
@@ -755,7 +806,7 @@ async def status_all() -> list[dict]:
         pol = load_policy(n)
         out.append({"name": n, "dir": ws.get("WS_DIR"), "port": ws.get("WS_PORT"),
                     "kind": "microvm" if vm else "sandbox", "agent": ws_agent(ws),
-                    "archived": int(ws.get("WS_ARCHIVED") or 0) or None,
+                    "archived": int(ws.get("WS_ARCHIVED") or 0) or None, "hermesOff": hermes_off(ws),
                     "browser": not vm or pol["vm_browser"],
                     "container": state, "containerDetail": detail,
                     "claude": claude.get(n, "stopped"),
@@ -782,6 +833,8 @@ def check_new_ws(name: str, raw_dir: str | None, kind: str = "sandbox", agent: s
         raise WsError("Type: sandbox or microvm")
     if agent not in AGENTS:
         raise WsError("Agent: " + " or ".join(AGENTS))
+    if agent == "hermes" and not features()["hermes"]:
+        raise WsError("Hermes is switched off (Settings → Hermes agents)")
     if agent == "hermes" and kind == "sandbox" and (missing := hermes_problems()):
         raise WsError("Hermes can't run here yet: " + "; ".join(missing))
     if kind == "microvm" and (missing := vm_problems()):
@@ -1433,7 +1486,7 @@ async def edit_ssh_key(kid: str, body: dict) -> dict:
         os.replace(tmp, SSH_POOL / f"{kid}.pub")
     for ws in all_ws():
         if kid in load_policy(ws["WS_NAME"])["ssh_keys"]:
-            if not is_archived(ws):     # reload: the agent lists keys with the comment they came with
+            if not is_dormant(ws):      # reload: the agent lists keys with the comment they came with
                 await ssh_add(ws["WS_NAME"], "-d", str(SSH_POOL / f"{kid}.pub"))
             await sync_agent(ws["WS_NAME"])
     return await ssh_key_info(kid)
@@ -1708,8 +1761,8 @@ async def start_agent(name: str):
 async def sync_agent(name: str):
     """Make the workspace agent hold exactly its assigned keys. Takes
     effect immediately, including for a Claude that's already running."""
-    if is_archived(load_ws(name)):
-        kill_agent(name)              # it starts again with Claude, after unarchiving
+    if is_dormant(load_ws(name)):
+        kill_agent(name)              # it starts again with the agent, once it may run
         return
     want = {}
     for kid in load_policy(name)["ssh_keys"]:
@@ -3102,6 +3155,8 @@ async def settings_api(req: Request, parts: list[str], w):
         return await claude_md_api(req, w)
     if parts[:1] == ["sharing"]:
         return await sharing_api(req, parts[1:], w)
+    if parts == ["features"] and m in ("GET", "PUT"):
+        return await features_api(req, w)
     if parts[:1] == ["backup"]:
         return await backup_api(req, parts[1:], w)
     if parts == ["monitoring", "password"] and m == "GET":
@@ -4078,7 +4133,7 @@ async def handle_share(req: Request, reader, w):
         if shares.limited(ip):
             return await respond(w, 429, "Too many bad links from your address: wait a few minutes\n")
         s = shares.by_token(path[3:])
-        if not s or not load_ws(s["workspace"]):
+        if not s or not (ws := load_ws(s["workspace"])) or is_dormant(ws):
             shares.bad_link(ip)
             shares.log(f"bad or ended link from {ip}")
             return await respond(w, 404, SHARE_ENDED, "text/html; charset=utf-8")
@@ -4096,6 +4151,8 @@ async def handle_share(req: Request, reader, w):
                              {"Content-Security-Policy": share_csp(cfg), "X-Frame-Options": "DENY"})
 
     s = shares.guest(req.cookies().get(shares.COOKIE, ""))
+    if s and is_dormant(load_ws(s["workspace"])):
+        s = None                  # archived, or Hermes switched off (its links are revoked then anyway)
     if not s:
         if path.startswith("/api/"):
             return await send_json(w, {"error": "This share has ended", "ended": True}, 401)
@@ -5024,7 +5081,7 @@ async def main():
                for addr in BIND]
     for ws in all_ws():
         write_container_files(ws)        # the container proxies' profiles, for the proxy service
-        if not is_archived(ws):
+        if not is_dormant(ws):
             await open_sandbox_listener(ws)
     try:
         mcp_server = await builds.serve_mcp(load_ws, lambda n: load_policy(n)["builds"])

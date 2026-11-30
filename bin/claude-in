@@ -36,6 +36,10 @@ agent="${WS_AGENT:-claude}"
 if [[ $mode == gateway && $agent != hermes ]]; then
   echo "'$name' runs $agent: only Hermes workspaces have a gateway." >&2; exit 1
 fi
+# Settings → Hermes agents: while it's off, Hermes workspaces stay stopped
+if [[ $agent == hermes ]] && grep -qx 'HERMES=0' "$ROOT/ui/features.env" 2>/dev/null; then
+  echo "Hermes is switched off (Settings → Hermes agents): '$name' stays stopped until it's on again." >&2; exit 1
+fi
 # The interactive agent and the gateway each get the full profile and the
 # session prompt; shells and commands an auxiliary one (it doesn't count as
 # what the running agent started with)

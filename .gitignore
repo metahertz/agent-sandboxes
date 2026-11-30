@@ -15,5 +15,6 @@ monitoring/data/
 inbox/
 opt/
 ui/share.env
+ui/features.env
 ui/shares.json
 ui/shares.log

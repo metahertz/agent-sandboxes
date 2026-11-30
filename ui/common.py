@@ -251,6 +251,29 @@ def is_archived(ws: dict[str, str] | None) -> bool:
     return bool(ws) and bool(ws.get("WS_ARCHIVED"))
 
 
+FEATURES_ENV = ROOT / "ui" / "features.env"     # Settings → Hermes agents (HERMES=0 switches it off)
+
+
+def features() -> dict[str, bool]:
+    """Optional parts switched on or off in Settings: on unless the file says
+    otherwise. Read each time, so the proxy service and bin/claude-in agree."""
+    try:
+        env = read_env(FEATURES_ENV)
+    except OSError:
+        env = {}
+    return {"hermes": env.get("HERMES", "1") != "0"}
+
+
+def hermes_off(ws: dict[str, str] | None) -> bool:
+    """A Hermes workspace while Hermes is switched off: stopped, kept."""
+    return bool(ws) and ws.get("WS_AGENT") == "hermes" and not features()["hermes"]
+
+
+def is_dormant(ws: dict[str, str] | None) -> bool:
+    """Nothing of it may run: archived, or a Hermes workspace with Hermes off."""
+    return is_archived(ws) or hermes_off(ws)
+
+
 def set_archived(name: str, on: bool):
     """Add or drop the WS_ARCHIVED line of <name>.env, in place (same owner and mode)."""
     path = WS_ROOT / f"{name}.env"

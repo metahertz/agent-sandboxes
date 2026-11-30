@@ -273,6 +273,8 @@ textarea:focus, select:focus { outline: 2px solid var(--accent); outline-offset:
 /* microVM workspaces: their own Access-tab notes; no container-only parts */
 #detail.is-vm .sandbox-only, #detail:not(.is-vm) .vm-only { display: none !important; }
 #detail.is-hermes .claude-only, #detail:not(.is-hermes) .hermes-only { display: none !important; }
+/* Settings → Hermes agents off: no way to make one */
+body.no-hermes .hermes-feature { display: none !important; }
 
 /* guided Hermes setup */
 .guide-body { flex: 1; overflow: auto; padding: 8px 20px 20px; display: flex; flex-direction: column; gap: 14px; }

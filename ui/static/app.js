@@ -120,7 +120,7 @@ function matches(w, words) {
 }
 
 function wsRow(w, act) {
-  const b = el("button", { className: `ws-item${side.compact ? " compact" : ""}${act ? ` ${act}` : ""}${w.archived ? " archived" : ""}`, type: "button" });
+  const b = el("button", { className: `ws-item${side.compact ? " compact" : ""}${act ? ` ${act}` : ""}${w.archived || w.hermesOff ? " archived" : ""}`, type: "button" });
   b.setAttribute("aria-current", String(state.view === "ws" && w.name === state.selected));
   const ACT_TITLE = { working: `${agentName(w)} is working`, waiting: `${agentName(w)} finished or needs you`, unread: "New output since you looked" };
   const mark = el("span", { className: `act ${act}`, title: ACT_TITLE[act] || "" });
@@ -135,7 +135,7 @@ function wsRow(w, act) {
     title: `${w.kind === "microvm" ? "VM" : "Container"}: ${w.container}` });
   const dl = el("span", { className: `dot ${CLAUDE_TONE[w.claude] || "none"}`, title: `${agentName(w)}: ${w.claude}` });
   dots.append(dc, dl);
-  dots.hidden = !!w.archived;
+  dots.hidden = !!(w.archived || w.hermesOff);
   b.append(dots);
   const sub = w.dir.replace(/^\/home\/[^/]+/, "~") + (w.kind === "microvm" ? " · microVM" : "")
     + (w.agent === "hermes" ? " · Hermes" : "") + ((w.tags || []).length ? ` · ${w.tags.map((t) => `#${t}`).join(" ")}` : "");
@@ -146,6 +146,7 @@ function wsRow(w, act) {
 }
 
 const ARCHIVED = "￿￿archived";    // sorts after "￿other"
+const HERMES_OFF = "￿￿hermes";     // Hermes switched off: after the archived
 
 function renderList() {
   const list = $("#ws-list");
@@ -169,7 +170,7 @@ function renderList() {
   const add = (key, w) => (groups.get(key) || groups.set(key, []).get(key)).push(w);
   // archived ones last, folded away unless opened (for that group, being in side.collapsed means open)
   for (const w of shown) {
-    add(w.archived ? ARCHIVED : side.pinned.has(w.name) ? "\u0000pinned" : (w.tags || [])[0] || "￿other", w);
+    add(w.archived ? ARCHIVED : w.hermesOff ? HERMES_OFF : side.pinned.has(w.name) ? "\u0000pinned" : (w.tags || [])[0] || "￿other", w);
   }
   const keys = [...groups.keys()].sort();
   const flat = keys.length === 1 && keys[0] === "￿other";
@@ -177,8 +178,8 @@ function renderList() {
   for (const key of keys) {
     const items = groups.get(key);
     if (!flat) {
-      const label = key === "\u0000pinned" ? "Pinned" : key === "￿other" ? "Other" : key === ARCHIVED ? "Archived" : `#${key}`;
-      const open = words.length > 0 || side.collapsed.has(key) === (key === ARCHIVED);
+      const label = key === "\u0000pinned" ? "Pinned" : key === "￿other" ? "Other" : key === ARCHIVED ? "Archived" : key === HERMES_OFF ? "Hermes (switched off)" : `#${key}`;
+      const open = words.length > 0 || side.collapsed.has(key) === (key === ARCHIVED || key === HERMES_OFF);
       const head = el("button", { className: "ws-group", type: "button" },
         el("span", { className: "caret", textContent: "▾" }), el("span", { textContent: label }),
         el("span", { className: "count", textContent: `${items.length}` }));
@@ -341,7 +342,7 @@ function renderDetail() {
   $("#d-pending").hidden = !w.policyPending;
   // Hermes' gateway (a VM's state comes from GET .../gateway: an ssh round trip)
   const gw = w.gateway === "unknown" ? gatewayState[w.name] : w.gateway;
-  $("#d-gateway").hidden = w.agent !== "hermes" || !!w.archived;
+  $("#d-gateway").hidden = w.agent !== "hermes" || !!w.archived || !!w.hermesOff;
   if (w.agent === "hermes") {
     setPill($("#d-gateway"), "gateway", gw || "…", GATEWAY_TONE[gw]);
     if (w.gateway === "unknown" && !(w.name in gatewayState)) fetchGateway(w);
@@ -385,15 +386,21 @@ function renderDetail() {
 
 // An archived workspace: just the note (Unarchive, Remove); nothing to attach to
 function renderArchived(w, vm) {
-  const on = !!w.archived;
+  const off = !w.archived && !!w.hermesOff, on = !!w.archived || off;   // off: Hermes switched off in Settings
   $("#detail").classList.toggle("archived", on);
-  $("#archived-note").hidden = !on;
+  $("#archived-note").hidden = !w.archived;
+  $("#hermes-off-note").hidden = !off;
   $("#d-claude").hidden = on;
   if (!on) return false;
-  setPill($("#d-container"), "archived", new Date(w.archived * 1000).toLocaleDateString(), "");
-  $("#an-when").textContent = `since ${new Date(w.archived * 1000).toLocaleString()}`;
-  $("#an-dir").textContent = w.dir;
-  $("#an-vm").textContent = vm ? "; the VM's disk is kept too (not in the backups)" : "; the stopped container is kept too";
+  if (off) {
+    setPill($("#d-container"), "Hermes", "switched off", "");
+    $("#ho-dir").textContent = w.dir;
+  } else {
+    setPill($("#d-container"), "archived", new Date(w.archived * 1000).toLocaleDateString(), "");
+    $("#an-when").textContent = `since ${new Date(w.archived * 1000).toLocaleString()}`;
+    $("#an-dir").textContent = w.dir;
+    $("#an-vm").textContent = vm ? "; the VM's disk is kept too (not in the backups)" : "; the stopped container is kept too";
+  }
   $("#archive-confirm").hidden = true;
   disconnectTerm();
   Object.keys(FRAMES).forEach(clearFrame);
@@ -510,6 +517,8 @@ $("#remove-btn").addEventListener("click", () => {
 });
 const hideConfirm = () => { $("#remove-confirm").hidden = true; $("#archive-confirm").hidden = true; };
 $("#an-remove").addEventListener("click", () => $("#remove-btn").click());
+$("#ho-remove").addEventListener("click", () => $("#remove-btn").click());
+$("#ho-settings").addEventListener("click", () => showPage("settings"));
 
 $("#archive-btn").addEventListener("click", () => {
   const w = current();
@@ -530,7 +539,7 @@ async function setArchived(on) {
     hideConfirm();
     const notes = r.notes || [];
     msg(notes.length ? notes.join(" ") : on ? (r.revoked ? `Archived; revoked ${r.revoked} share link(s).` : "Archived.")
-      : `Unarchived: start the ${w.kind === "microvm" ? "VM" : "container"} and Claude when you need them.`, notes.length > 0);
+      : `Unarchived: start the ${w.kind === "microvm" ? "VM" : "container"} and ${agentName(w)} when you need them.`, notes.length > 0);
   } catch (e) {
     msg(e.message, true);
   }
@@ -2362,6 +2371,7 @@ function googleReturn() {
 
 async function loadSettings() {
   loadAuth();
+  loadFeatures();
   loadBuildHost();
   try {
     const st = await api("GET", "settings/monitoring");
@@ -3214,6 +3224,52 @@ $("#sr-check").addEventListener("click", async () => {
   } catch (e) { srMsg(e.message, true); }
 });
 
+// ------------------------------------------------------------------ Settings → Hermes agents
+
+function featMsg(text, isErr = false) { const e = $("#feat-msg"); e.textContent = text; e.classList.toggle("err", isErr); }
+
+function applyFeatures(f) {
+  document.body.classList.toggle("no-hermes", !f.hermes);
+  if (!f.hermes) {
+    newForm.elements.agent.value = "claude";
+    $("#new-agent-hint").hidden = true;
+  }
+  $("#feat-hermes").checked = f.hermes;
+  const n = f.workspaces.length;
+  $("#feat-hermes-ws").textContent = !n ? "No Hermes workspaces yet."
+    : `Hermes workspaces: ${f.workspaces.join(", ")}${f.hermes ? "" : " (stopped while this is off)"}.`;
+}
+
+async function loadFeatures() {
+  try { applyFeatures(await api("GET", "settings/features")); } catch { /* an older server: leave everything shown */ }
+}
+
+$("#feat-hermes").addEventListener("change", async (ev) => {
+  const box = ev.currentTarget, on = box.checked;
+  if (!on) {
+    const n = state.workspaces.filter((w) => w.agent === "hermes" && !w.archived).length;
+    if (n && !confirm(`Switch Hermes off? ${n === 1 ? "Its workspace stops" : `Its ${n} workspaces stop`} `
+      + "(Hermes, gateway, container or VM, share links); everything is kept for when it's on again.")) {
+      box.checked = true;
+      return;
+    }
+  }
+  box.disabled = true;
+  featMsg(on ? "Switching Hermes on…" : "Stopping the Hermes workspaces…");
+  try {
+    const r = await api("PUT", "settings/features", { hermes: on });
+    applyFeatures(r);
+    featMsg((on ? "Hermes is on: start its workspaces when you need them." : "Hermes is off.")
+      + (r.revoked ? ` Share links ended: ${r.revoked}.` : "")
+      + (r.notes?.length ? ` ${r.notes.join(" ")}` : ""), (r.notes || []).length > 0);
+    refresh();
+  } catch (e) {
+    box.checked = !on;
+    featMsg(e.message, true);
+  }
+  box.disabled = false;
+});
+
 // ------------------------------------------------------------------ boot (keep last: it uses everything above)
 
 window.addEventListener("hashchange", () => {
@@ -3224,6 +3280,7 @@ window.addEventListener("hashchange", () => {
 });
 
 if (state.view in PAGE_LOAD) PAGE_LOAD[state.view]();
+loadFeatures();
 googleReturn();
 refresh();
 setInterval(refresh, 4000);

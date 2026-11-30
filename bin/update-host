@@ -79,8 +79,11 @@ for prof in claude-browser hermes-sandbox; do
     bin/render-host-file "nono/$prof.jsonc" > ~/.config/nono/profiles/$prof.jsonc
   fi
 done
-# Hermes (sandbox-kind Hermes workspaces): the pinned release, once installed
-if [[ -e opt/hermes/installed-commit ]] && changed hermes.lock; then
+# Hermes (sandbox-kind Hermes workspaces): the pinned release, once installed,
+# unless it's switched off in Settings (then the UI says when it's out of date)
+if grep -qx 'HERMES=0' ui/features.env 2>/dev/null; then
+  changed hermes.lock && note "Hermes is switched off, so it wasn't updated: bin/install-hermes after switching it on."
+elif [[ -e opt/hermes/installed-commit ]] && changed hermes.lock; then
   say "Updating Hermes to the pinned release"
   bin/install-hermes
 elif changed hermes.lock && [[ ! -e opt/hermes/installed-commit ]]; then

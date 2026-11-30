@@ -34,7 +34,7 @@
     <nav id="ws-list" class="ws-list" aria-label="Workspaces"></nav>
 
     <button id="new-toggle" class="btn ghost new-toggle" type="button">+ New workspace</button>
-    <button id="guide-btn" class="btn ghost new-toggle" type="button" aria-current="false">✦ Set up a Hermes agent (guided)</button>
+    <button id="guide-btn" class="btn ghost new-toggle hermes-feature" type="button" aria-current="false">✦ Set up a Hermes agent (guided)</button>
     <form id="new-form" class="new-form" hidden>
       <label>Name
         <input name="name" required pattern="[a-z0-9][a-z0-9\-]{0,29}" placeholder="my-app" autocomplete="off">
@@ -42,7 +42,7 @@
       <label>Project folder <span class="muted">(optional)</span>
         <input name="dir" placeholder="~/projects/my-app" autocomplete="off">
       </label>
-      <label>Agent
+      <label class="hermes-feature">Agent
         <select name="agent">
           <option value="claude">Claude Code</option>
           <option value="hermes">Hermes Agent (Nous Research): its own model provider, optional messaging gateway</option>
@@ -91,7 +91,7 @@
     <section id="empty" class="empty">
       <h1>No workspace selected</h1>
       <p>Each workspace is a project folder, a Claude Code session confined by nono, and a browser sandbox container that only that session can reach.</p>
-      <p>New to Hermes Agent? <button class="linkish" type="button" id="empty-guide">Set one up step by step</button>.</p>
+      <p class="hermes-feature">New to Hermes Agent? <button class="linkish" type="button" id="empty-guide">Set one up step by step</button>.</p>
     </section>
 
     <section id="detail" class="detail" hidden>
@@ -138,6 +138,13 @@
         <div class="row">
           <button class="btn primary" id="ar-yes">Archive workspace</button>
           <button class="btn ghost" id="ar-no">Cancel</button>
+        </div>
+      </div>
+      <div class="archived-note" id="hermes-off-note" hidden>
+        <p><strong>Hermes is switched off</strong> (Settings → Hermes agents). Nothing of this workspace runs. Its project folder <code id="ho-dir"></code>, its Hermes home and its access settings are kept, and it can start again once Hermes is on.</p>
+        <div class="row">
+          <button class="btn" id="ho-settings">Open Settings</button>
+          <button class="btn danger ghost" id="ho-remove">Remove…</button>
         </div>
       </div>
       <div class="archived-note" id="archived-note" hidden>
@@ -935,6 +942,13 @@
             <button class="btn ghost" type="button" id="auth-logout-others">Sign out other sessions</button>
           </div>
           <p class="form-msg" id="auth-msg" role="status"></p>
+        </section>
+        <section class="card" id="features-card">
+          <h2>Hermes agents</h2>
+          <label class="check"><input type="checkbox" id="feat-hermes"> <span>Offer <a href="https://github.com/NousResearch/hermes-agent" target="_blank" rel="noopener">Hermes Agent</a> workspaces: the agent choice, the guided setup, chat gateways</span></label>
+          <p class="hint">Switching it off stops every Hermes workspace (Hermes, its gateway, its container or VM, its share links) and keeps it, as archiving does: its files, its Hermes home and its access settings stay, and it comes back when this is on again. Claude Code workspaces, Google grants and chat tokens aren't affected.</p>
+          <p class="hint" id="feat-hermes-ws"></p>
+          <p class="form-msg" id="feat-msg" role="status"></p>
         </section>
       </div>
       <form id="sr-form" class="settings-form" autocomplete="off">
