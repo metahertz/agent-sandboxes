@@ -406,3 +406,14 @@ body.no-hermes .hermes-feature { display: none !important; }
 .callout p { margin: 0 0 8px; }
 .callout code { word-break: break-all; }
 #sr-summary:not(:empty) { margin-top: 12px; }
+
+/* connection notice (app.js renderConn) */
+.conn { position: fixed; top: 10px; left: 0; right: 0; margin: 0 auto; width: fit-content; z-index: 50; max-width: calc(100vw - 32px); box-sizing: border-box; display: flex; align-items: center; gap: 10px; padding: 6px 8px 6px 14px; border: 1px solid var(--line); border-left: 4px solid var(--muted); border-radius: var(--radius); background: var(--surface); box-shadow: 0 4px 16px rgb(0 0 0 / .15); font-size: 13px; }
+.conn:not(:has(button:not([hidden]))) { padding-right: 14px; }
+.conn.ok { border-left-color: var(--ok); }
+.conn.warn { border-left-color: var(--warn); }
+.conn.bad { border-left-color: var(--bad); }
+.conn .btn { padding: 3px 10px; font-size: 12px; }
+/* while the host doesn't answer, what's shown is from the last answer */
+@media (max-width: 760px) { .conn { top: auto; bottom: 12px; } }   /* clear of the header's menu */
+body.stale .ws-list, body.stale #detail .detail-head .pill { opacity: .55; transition: opacity .3s; }

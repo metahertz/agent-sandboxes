@@ -13,6 +13,11 @@
 <script src="/static/app.js" defer></script>
 </head>
 <body>
+<div id="conn" class="conn" role="status" aria-live="polite" hidden>
+  <span id="conn-msg"></span>
+  <button class="btn ghost" type="button" id="conn-retry" hidden>Try now</button>
+  <button class="btn ghost" type="button" id="conn-reload" hidden>Reload</button>
+</div>
 <div class="shell">
   <aside class="sidebar">
     <header class="brand">
@@ -31,7 +36,7 @@
       </select>
       <button id="ws-compact" class="btn ghost icon" type="button" aria-pressed="false" title="Compact rows">☰</button>
     </div>
-    <nav id="ws-list" class="ws-list" aria-label="Workspaces"></nav>
+    <nav id="ws-list" class="ws-list" aria-label="Workspaces"><p class="ws-empty">Loading workspaces…</p></nav>
 
     <button id="new-toggle" class="btn ghost new-toggle" type="button">+ New workspace</button>
     <button id="guide-btn" class="btn ghost new-toggle hermes-feature" type="button" aria-current="false">✦ Set up a Hermes agent (guided)</button>
@@ -187,6 +192,10 @@
           <button type="button" data-key="up" title="Up">↑</button>
           <button type="button" data-key="down" title="Down">↓</button>
           <button type="button" data-key="ctrl-c" title="Ctrl-C">^C</button>
+        </div>
+        <div class="overlay" id="term-conn" hidden>
+          <p id="term-conn-msg"></p>
+          <button class="btn" type="button" id="term-conn-retry">Reconnect now</button>
         </div>
         <div class="overlay" id="term-overlay" hidden>
           <p id="term-overlay-msg"></p>
