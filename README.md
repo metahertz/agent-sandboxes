@@ -122,7 +122,8 @@ flowchart LR
 | `ui/shares.py`, `ui/static/guest.*` | Sharing a workspace: share links, guest sessions; the guest's page |
 | `ui/relay.py` | The sharing relay: its settings, the VPS's script, the reverse SSH tunnel (run by the UI) |
 | `ui/share.env` ✱, `secrets/relay/` ✱ | Relay settings (share hostnames, VPS); the tunnel's key and the VPS's pinned host key |
-| `ui/shares.json` ✱, `ui/shares.log` ✱ | Share links (token hashes, scope, expiry); who joined, left, downloaded, uploaded |
+| `ui/shares.json` ✱, `ui/shares.log` ✱ | Shares (link token hashes, scope, chat guests, expiry); who joined, left, downloaded, uploaded, and chat grants |
+| `ui/features.env` | Settings → Hermes agents (`HERMES=0` while it's off; no file: on) |
 
 ✱ created at runtime, git-ignored.
 
@@ -479,6 +480,27 @@ Hermes gets the same isolation as Claude, in either kind:
 - **Install and updates:** `bin/update-host` reinstalls Hermes when the pin in `hermes.lock`
   changes. Hermes' own `hermes update` can't write the read-only install.
 
+**Switching Hermes off** (*Settings → Hermes agents*): for a host that only runs Claude
+Code, or to stop every Hermes agent at once.
+- **Every Hermes workspace is stopped and kept,** as archiving does but without marking it
+  archived:
+  - Hermes, its gateway, its container or VM, its listener and proxies, and its share
+    links all stop.
+  - The project folder, Hermes home (`state/<name>/hermes`), access settings and backups
+    stay.
+  - These workspaces sit in a folded *Hermes (switched off)* group in the sidebar.
+- **Nothing Hermes can start:**
+  - The agent choice and the guided setup are hidden.
+  - The API refuses to create or start a Hermes workspace, or its gateway (409), and
+    `bin/claude-in` won't run one.
+  - `bin/update-host` doesn't update Hermes, but leaves the install in place.
+- **Switching it back on** makes the workspaces startable again: start them when you need
+  them. A workspace you archived yourself stays archived.
+- **Not affected:** Claude Code workspaces, Google grants, and the Discord, Slack and
+  Telegram token types, which work for Claude too.
+- **Where it's kept:** `ui/features.env` (`HERMES=0`). It's read on every check, so the UI,
+  the proxy service and `claude-in` always agree.
+
 ### Google access (grants)
 
 A **Google grant** gives a workspace read access to Gmail or Calendar that is narrower than
@@ -732,6 +754,8 @@ The agent signs in one of two ways:
 - **Backup** (*Settings*): tarballs of the workspace folders, this app's settings and
   secrets, and Claude Code's config, copied to an SMB share on a schedule, with old ones
   pruned. See [Backup](#backup).
+- **Hermes agents** (*Settings*): offer Hermes workspaces or not. Off stops and keeps the
+  existing ones. See [Hermes workspaces](#hermes-workspaces).
 
 ### From the shell
 
@@ -851,7 +875,8 @@ that line first; the UI refuses such keys).
 ## Sharing a workspace
 
 A workspace's **Share** tab makes a link for one person, somewhere else on the
-internet, to watch Claude work there or to drive it with you:
+internet, to watch its agent (Claude Code or Hermes) work there or to drive it
+with you:
 
 - **Terminal:** *watch only* (a read-only tmux client that ignores the guest's
   window size, and the page drops their keystrokes too) or *watch and type*.
@@ -863,9 +888,28 @@ internet, to watch Claude work there or to drive it with you:
 
 Links expire after 1 hour to 7 days. *Revoke* or *New link* disconnects the
 guest at once. The sidebar and the workspace header show who is in the terminal.
-A guest who types acts as Claude in that workspace: with its keys, tokens,
+A guest who types acts as the agent in that workspace: with its keys, tokens,
 network access and files. `ui/shares.log` records who joined, left,
 downloaded and uploaded.
+
+**A Hermes workspace** shares the same way: the terminal is Hermes' TUI, and
+guests see the project folder only, never Hermes' memory and skills (its home).
+It can also let the guest **chat with the agent** through its gateway:
+- **What it adds:** tick *Let them chat with the agent*, pick a platform the gateway is on
+  (Telegram, Discord or Slack, from the tokens ticked in the Access tab) and enter the
+  guest's user ID there. That ID joins the gateway's allowed users for as long as the
+  share lasts.
+- **With or without a link:** untick *A link* for chat alone. That needs no sharing relay.
+- **When it applies:** a running gateway restarts to let the guest in, and again when the
+  share is revoked or expires, within about 15 seconds. When the UI starts, it also
+  restarts any gateway that has had chat guests, so a grant that ended while it was down
+  doesn't linger.
+- **Where it's set:** by the host, like the Access tab's own list: the gateway's nono
+  profile, or the VM gateway's command line. The agent can't widen it. The Access tab shows
+  the guests' IDs read-only, next to yours.
+- **What it means:** a guest who chats gives the agent instructions, as you do. The agent
+  acts with the workspace's tokens, Google grants and network access.
+- **The log:** chat grants and their ends go to `ui/shares.log`.
 
 **How guests reach it: your own VPS as the relay.** Guests never reach this
 host directly, so you need no port forward, static IP or STUN/TURN here, and
