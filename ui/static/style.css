@@ -406,3 +406,5 @@ body.no-hermes .hermes-feature { display: none !important; }
 .callout p { margin: 0 0 8px; }
 .callout code { word-break: break-all; }
 #sr-summary:not(:empty) { margin-top: 12px; }
+.bh-remote-head { margin-top: 18px; }
+.bh-remote-head h3 { margin: 0; }

@@ -1363,8 +1363,13 @@ async function loadBuildHost() {
   // The Mac reaches the build host from outside: a loopback address means this machine
   const [user, at] = r.host.includes("@") ? r.host.split("@") : ["aiogit", r.host];
   const host = !at || /^(127\.|localhost$|::1$)/.test(at) ? location.hostname : at;
+  // the hosts' keys go with the command, so the Mac doesn't trust them on first contact
+  const known = (lines) => ` --known-hosts ${btoa(lines.join("\n") + "\n")}`;
+  const hostLabel = (h, p) => (Number(p) === 22 ? h : `[${h}]:${p}`);
   $("#bh-cmd-mac").textContent = `tar xzf aio-build-worker.tar.gz && aio-build-worker/buildhost/install-worker --host ${user}@${host}`
-    + (Number(r.port) && Number(r.port) !== 22 ? ` --port ${r.port}` : "");
+    + (Number(r.port) && Number(r.port) !== 22 ? ` --port ${r.port}` : "")
+    + (r.hostKey ? known([`${hostLabel(host, r.port || 22)} ${r.hostKey}`]) : "");
+  renderBuildRemote(r, user, known, hostLabel);
   if (!r.host || !r.workers.length) $("#bh-setup").open = true;
   setPill($("#bh-state"), "build host", !r.host ? "not set up" : r.connected ? "connected" : "not connected",
     !r.host ? "" : r.connected ? "ok" : "bad");
@@ -1389,6 +1394,45 @@ async function loadBuildHost() {
   if (!rows.length) rows.push(el("p", { className: "muted", textContent: r.connected ? "No workers yet: add one below." : "Connect to the build host to see its workers." }));
   $("#bh-workers").replaceChildren(...rows);
 }
+// Macs on other networks: through the sharing relay's VPS (a jump account and a second tunnel)
+const REMOTE_TUNNEL = { up: ["ok", "tunnel up"], connecting: ["warn", "connecting"], down: ["bad", "tunnel down"], off: ["", "off"] };
+
+function renderBuildRemote(r, user, known, hostLabel) {
+  const x = r.remote || {};
+  const box = $("#bh-remote");
+  box.checked = !!x.on;
+  box.disabled = !x.on && !x.relayReady;
+  $("#bh-remote-why").hidden = !!(x.on || x.relayReady);
+  $("#bh-remote-why").textContent = "It needs the sharing relay first: set up the VPS in Settings → Sharing relay.";
+  $("#bh-remote-steps").hidden = !x.on;
+  const st = $("#bh-remote-state");
+  st.hidden = !x.on;
+  const [tone, word] = REMOTE_TUNNEL[x.tunnel?.state] || ["", x.tunnel?.state || ""];
+  st.className = `pill ${tone}`;
+  st.textContent = word;
+  st.title = x.tunnel?.error ? `${x.tunnel.error}${/forward/i.test(x.tunnel.error) ? " (run the VPS script again?)" : ""}` : "";
+  if (!x.on) return;
+  const cmd = `tar xzf aio-build-worker.tar.gz && aio-build-worker/buildhost/install-worker --host ${user}@127.0.0.1`
+    + ` --port ${x.buildPort} --jump ${x.jumpUser}@${x.vps}` + (x.sshPort !== 22 ? ` --jump-port ${x.sshPort}` : "");
+  // both keys pinned, or neither (a missing one would make the Mac refuse that host)
+  $("#bh-cmd-remote").textContent = r.hostKey && x.vpsKnown
+    ? cmd + known([`${hostLabel("127.0.0.1", x.buildPort)} ${r.hostKey}`, x.vpsKnown])
+    : cmd;
+  if (!r.hostKey) bhMsg("Test the connection to the build host first, so its key can be pinned on the Mac.", true);
+}
+
+$("#bh-remote").addEventListener("change", async (ev) => {
+  const box = ev.currentTarget, f = $("#bh-form").elements;
+  box.disabled = true;
+  try {
+    await api("PUT", "builds/config", { host: f.host.value.trim(), port: Number(f.port.value || 22), remote: box.checked });
+    bhMsg(box.checked ? "On: run the VPS script again (Settings → Sharing relay), then install the Mac with the command below."
+      : "Off: the build tunnel is closed. The VPS's jump account stays until you run the script again.");
+  } catch (e) { box.checked = !box.checked; bhMsg(e.message, true); }
+  box.disabled = false;
+  setTimeout(loadBuildHost, 1500);
+});
+
 $("#bh-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const f = ev.currentTarget.elements;
@@ -1407,7 +1451,8 @@ $("#bh-add").addEventListener("submit", async (ev) => {
   const f = ev.currentTarget.elements;
   try {
     await api("POST", "builds/workers", { name: f.name.value.trim(), key: f.key.value.trim() });
-    bhMsg(`Added ${f.name.value.trim()}. Start the worker on the Mac.`);
+    bhMsg(`Added ${f.name.value.trim()}. Start the worker on the Mac.`
+      + ($("#bh-remote").checked ? " For a Mac elsewhere, run the VPS script again (Settings → Sharing relay)." : ""));
     f.name.value = ""; f.key.value = "";
   } catch (e) { bhMsg(e.message, true); }
   loadBuildHost();

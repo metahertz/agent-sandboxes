@@ -143,19 +143,20 @@ def config() -> dict:
         c = json.loads(CONFIG_FILE.read_text())
     except (OSError, ValueError):
         c = {}
-    return {"host": c.get("host", ""), "port": int(c.get("port", 22) or 22)}
+    return {"host": c.get("host", ""), "port": int(c.get("port", 22) or 22), "remote": c.get("remote") is True}
 
 
-def save_config(host: str, port: int):
+def save_config(host: str, port: int, remote: bool | None = None):
     host, port = host.strip(), int(port)
     if host and not HOST_RE.match(host):
         raise BuildError("Build host: user@host, e.g. aiogit@127.0.0.1")
     if not 1 <= port <= 65535:
         raise BuildError("Port: 1-65535")
     old = config()
+    remote = old["remote"] if remote is None else bool(remote)
     BUILDS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = CONFIG_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"host": host, "port": port}) + "\n")
+    tmp.write_text(json.dumps({"host": host, "port": port, "remote": remote}) + "\n")
     tmp.chmod(0o600)
     tmp.replace(CONFIG_FILE)
     if (old["host"], old["port"]) != (host, port):
@@ -173,6 +174,26 @@ async def ensure_key() -> str:
         return UI_KEY.with_suffix(".pub").read_text().strip()
     except OSError:
         return ""
+
+
+def host_key() -> str:
+    """The build host's key ("type base64") as this host pinned it on first
+    contact: the worker's installer pins it on the Mac, under the name and
+    port the Mac uses, so the Mac never trusts a key on first contact."""
+    try:
+        lines = [ln.split() for ln in KNOWN_HOSTS.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
+    except OSError:
+        return ""
+    lines = [f for f in lines if len(f) >= 3]
+    f = next((f for f in lines if f[1] == "ssh-ed25519"), lines[0] if lines else None)
+    return f"{f[1]} {f[2]}" if f else ""
+
+
+def target() -> tuple[str, int]:
+    """Where this host reaches the build host's sshd (the build relay forwards there)."""
+    c = config()
+    host = c["host"].rpartition("@")[2].strip("[]")
+    return host, c["port"]
 
 
 def ssh_base() -> list[str]:

@@ -3096,18 +3096,51 @@ def build_bundle(top: str, files: list[str]) -> bytes:
     return buf.getvalue()
 
 
+def build_relay_keys() -> dict[str, str] | None:
+    """For the VPS script: the workers' keys while Macs elsewhere may build through it."""
+    return builds.pinned_worker_keys() if builds.config()["remote"] else None
+
+
+async def apply_build_relay():
+    """The build tunnel to the VPS: up while Macs elsewhere may build through it."""
+    c = builds.config()
+    relay.build_target["to"] = builds.target() if c["remote"] and c["host"] else None
+    await relay.build_tunnel.apply()
+
+
+async def build_remote_status() -> dict:
+    env, pin = relay.settings(), await relay.pinned()
+    known = ""
+    try:
+        known = next(ln for ln in relay.KNOWN.read_text().splitlines() if ln.strip())
+    except (OSError, StopIteration):
+        pass
+    return {"on": builds.config()["remote"], "relayReady": relay.build_tunnel.ready(),
+            "tunnel": relay.build_tunnel.status(), "vps": env["vps"], "sshPort": env["sshPort"],
+            "vpsFingerprint": pin.get("fingerprint", ""), "vpsKnown": known,
+            "jumpUser": relay.JUMP_USER, "buildPort": relay.BUILD_PORT}
+
+
 async def builds_api(req: Request, parts: list[str], w):
     m = req.method
     try:
         if parts == [] and m == "GET":
             return await send_json(w, {**builds.overview(), "publicKey": await builds.ensure_key(),
+                                       "hostKey": builds.host_key(), "remote": await build_remote_status(),
                                        "workspaces": [x["WS_NAME"] for x in all_ws()
                                                       if load_policy(x["WS_NAME"])["builds"]]})
         if parts == ["config"] and m == "PUT":
             body = json.loads(req.body or b"{}")
-            builds.save_config(str(body.get("host", "")), int(body.get("port", 22) or 22))
+            remote = body.get("remote")
+            if remote is not None and not isinstance(remote, bool):
+                raise ValueError("remote: true or false")
+            if remote and not relay.build_tunnel.ready():
+                raise builds.BuildError("Set up the sharing relay first (Settings → Sharing relay): "
+                                        "Macs elsewhere reach the build host through the same VPS")
+            builds.save_config(str(body.get("host", "")), int(body.get("port", 22) or 22), remote)
             builds.monitor.start()
-            return await send_json(w, {"ok": True})
+            await apply_build_relay()
+            return await send_json(w, {"ok": True, "remote": await build_remote_status()})
         if parts == ["test"] and m == "POST":
             await builds.ensure_key()
             got = await builds.call_json("version")
@@ -4373,7 +4406,7 @@ async def sharing_status() -> dict:
             "desktop": cfg["desktop_origin"], "port": cfg["port"], "listening": bool(share_servers),
             "settings": env, "hostKey": await relay.pinned(), "publicKey": relay.public_key(),
             "tunnelKey": await relay.key_fingerprint(),
-            "tunnel": relay.tunnel.status(), "vpsScript": relay.vps_script(),
+            "tunnel": relay.tunnel.status(), "vpsScript": relay.vps_script(build_relay_keys()),
             "active": sum(1 for x in shares.listing() if x["active"])}
 
 
@@ -4417,6 +4450,7 @@ async def sharing_api(req: Request, parts: list[str], w):
             return await respond(w, 404, "Not found\n")
         await reopen_share_listener()
         await relay.tunnel.apply()
+        await apply_build_relay()          # the same VPS, key and host key
     return await send_json(w, await sharing_status())
 
 
@@ -5175,6 +5209,7 @@ async def main():
         mcp_server = None
     await reopen_share_listener()
     await relay.tunnel.apply()
+    await apply_build_relay()
     builds.monitor.start()
     drop_ambient_caps()
     for addr in BIND:

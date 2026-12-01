@@ -8,6 +8,15 @@ Everything is set up from Settings, Sharing relay: the names, the VPS, its
 host key (pinned once you confirm the fingerprint), the tunnel key, and the
 script to run on the VPS. The UI runs the tunnel itself and restarts it when
 it drops, so it is up whenever the UI is.
+
+The same VPS can carry Apple builds for Macs on other networks (Build
+workers → Apple builds): a second tunnel forwards the build host's ssh port
+to the VPS's 127.0.0.1:BUILD_PORT, and each Mac reaches it through a jump
+account that may open that one port and nothing else, with its own worker
+key. The VPS passes ssh along; it never sees the code or the results.
+
+  Mac --ssh (worker key)--> aio-buildjump@VPS --permitopen 127.0.0.1:BUILD_PORT-->
+      --reverse SSH tunnel (run by the UI)--> the build host's sshd (aiogit's forced commands)
 """
 
 import asyncio
@@ -22,6 +31,8 @@ DIR = ROOT / "secrets" / "relay"
 KEY = DIR / "id_ed25519"
 KNOWN = DIR / "known_hosts"
 RELAY_USER = "aio-relay"
+JUMP_USER = "aio-buildjump"       # the Macs' way in: may only open BUILD_PORT on the VPS
+BUILD_PORT = 18422                # the VPS end of the build tunnel (its 127.0.0.1)
 VPS_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9.-]*[a-z0-9])?$|^[0-9a-f:]{2,39}$")
 FP_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
 
@@ -184,28 +195,32 @@ CADDY
 """
 
 
-def vps_user_part(u: str, p: int, pub: str) -> str:
+def vps_user_part(u: str, what: str, key_lines: list[str], match: list[str], fwd: str) -> str:
     """Step 1 of the VPS script. It also works on a server with its own sshd
     setup: the key sits in a root-owned file that sshd uses for this user
     alone (whatever its AuthorizedKeysFile, home directories or StrictModes),
     AllowUsers gets the user, a config that fails `sshd -t` is taken back
     out, and it ends by checking what sshd will really do for the user."""
     keys = f"/etc/ssh/{u}.authorized_keys"
-    return f"""# 1. A user that may only open the tunnel: no shell, no other forwards.
-#    Its key is in {keys} (root's), which sshd uses for {u} alone.
+    key_text = "\n".join(key_lines)
+    # the jump account: exactly local forwarding (its keys can't refuse -R themselves); the
+    # tunnel account as before (its keys limit what it may listen on)
+    fwd_ok = "local" if fwd == "local" else f"yes|all|{fwd}"
+    match_text = "\n    ".join(match)
+    return f"""# {what}
+#    Its keys are in {keys} (root's), which sshd uses for {u} alone.
 nologin=/usr/sbin/nologin; [ -x $nologin ] || nologin=/bin/false
 id {u} >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/{u} --shell $nologin {u}
 usermod -p '*' {u}     # no password, but not "locked": sshd refuses locked accounts without PAM
 cat > {keys} <<'KEY'
-restrict,port-forwarding,permitlisten="127.0.0.1:{p}",command="/bin/false" {pub}
+{key_text}
 KEY
 chown root:root {keys}
 chmod 644 {keys}
 block='Match User {u}
     AuthorizedKeysFile {keys}
     PubkeyAuthentication yes
-    AllowTcpForwarding remote
-    PermitListen 127.0.0.1:{p}
+    {match_text}
     PermitTTY no
     X11Forwarding no
     AllowAgentForwarding no
@@ -224,7 +239,7 @@ if [ -d /etc/ssh/sshd_config.d ] && grep -qiE '^[[:space:]]*Include[[:space:]]+/
 else
   # no sshd_config.d: the block at the end of sshd_config (where Match blocks belong), between markers
   sed -i '/^# >>> {u}/,/^# <<< {u}/d' $cfg
-  printf '\\n# >>> {u} (agent-sandboxes sharing relay)\\n%s\\n# <<< {u}\\n' "$block" >> $cfg
+  printf '\\n# >>> {u} (agent-sandboxes relay)\\n%s\\n# <<< {u}\\n' "$block" >> $cfg
 fi
 for f in $cfg /etc/ssh/sshd_config.d/*.conf; do
   [ -f "$f" ] || continue
@@ -249,22 +264,35 @@ problems=0
 echo "$eff" | grep -qx "authorizedkeysfile {keys}" ||
   problem "sshd doesn't read {keys} for {u} (an earlier Match block in its config sets AuthorizedKeysFile?)"
 echo "$eff" | grep -qx "pubkeyauthentication yes" || problem "sshd has key logins off for {u}"
-echo "$eff" | grep -qE "^allowtcpforwarding (yes|all|remote)$" || problem "sshd doesn't allow {u} remote forwarding"
+echo "$eff" | grep -qE "^allowtcpforwarding ({fwd_ok})$" || problem "sshd doesn't allow {u} {fwd} forwarding, or allows more"
 if echo "$eff" | grep -q "^allowusers " && ! echo "$eff" | grep -qx "allowusers {u}"; then problem "AllowUsers leaves out {u}"; fi
 echo "$eff" | grep -q "^allowgroups " && problem "sshd has AllowGroups: add {u} to one of those groups"
 echo "$eff" | grep -qE "^deny(users|groups) " && echo "note: sshd has DenyUsers / DenyGroups: make sure {u} isn't in them" >&2
-echo "Tunnel key installed for {u}: $(ssh-keygen -lf {keys} | cut -d' ' -f2) (Settings shows the one it uses)"
+echo "Keys installed for {u}: $(ssh-keygen -lf {keys} | cut -d' ' -f2 | tr '\\n' ' ')"
 [ $problems = 0 ] || exit 1
 """
 
 
-def vps_script() -> str:
+def vps_script(build_keys: dict[str, str] | None = None) -> str:
+    """build_keys: while Macs elsewhere may build through the VPS, {worker name: its ssh key}."""
     cfg, pub = settings(), public_key()
     if not cfg["shareHost"] or not pub:
         return ""
     names = cfg["shareHost"] + (f", {cfg['desktopHost']}" if cfg["desktopHost"] else "")
     u, p = RELAY_USER, shares.RELAY_PORT
-    user_part = vps_user_part(u, p, pub)
+    listen = [p] + ([BUILD_PORT] if build_keys is not None else [])
+    user_part = vps_user_part(
+        u, "1. A user that may only open the tunnels: no shell, no other forwards.",
+        ["restrict,port-forwarding," + ",".join(f'permitlisten="127.0.0.1:{x}"' for x in listen)
+         + f',command="/bin/false" {pub}'],
+        ["AllowTcpForwarding remote", "PermitListen " + " ".join(f"127.0.0.1:{x}" for x in listen)], "remote")
+    if build_keys is not None:
+        lines = [f'restrict,port-forwarding,permitopen="127.0.0.1:{BUILD_PORT}",command="/bin/false" {k}  # {n}'
+                 for n, k in sorted(build_keys.items())] or ["# no Mac workers yet: add them in Build workers, then run this again"]
+        user_part += "\n" + vps_user_part(
+            JUMP_USER, f"1b. Mac build workers' way to the build host: they may only open 127.0.0.1:{BUILD_PORT}"
+            " (the build tunnel), with their worker keys. Run this again after adding a worker.",
+            lines, ["AllowTcpForwarding local", f"PermitOpen 127.0.0.1:{BUILD_PORT}", "PermitListen none"], "local")
     caddy = caddy_cloudflare(names, p) if cfg["cloudflare"] else f"""# 2. Caddy: HTTPS for {names} (Let's Encrypt), to the tunnel (it sets X-Forwarded-For itself)
 command -v caddy >/dev/null 2>&1 || {{ apt-get update && apt-get install -y caddy; }}
 cat > /etc/caddy/aio-share.caddy <<'CADDY'
@@ -291,9 +319,13 @@ echo "Relay ready: back in Settings, Sharing relay, check it from the internet."
 # ---------------------------------------------------------------- the tunnel
 
 class Tunnel:
-    """ssh -N -R, restarted with a growing delay when it exits; state for Settings."""
+    """ssh -N -R, restarted with a growing delay when it exits; state for Settings.
+    forward(): the -R spec, or None while it shouldn't run."""
 
-    def __init__(self):
+    def __init__(self, label: str, forward, enabled=lambda: settings()["tunnel"]):
+        self.label = label
+        self.forward = forward
+        self.enabled = enabled
         self.proc: asyncio.subprocess.Process | None = None
         self.task: asyncio.Task | None = None
         self.state = "off"
@@ -301,12 +333,12 @@ class Tunnel:
         self.since = 0.0
 
     def command(self) -> list[str]:
-        env, cfg = settings(), shares.config()
+        env = settings()
         return ["ssh", "-F", "none", "-N", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
                 "-i", str(KEY), "-o", f"UserKnownHostsFile={KNOWN}", "-o", "StrictHostKeyChecking=yes",
                 "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                 "-o", "ConnectTimeout=15", "-p", str(env["sshPort"]),
-                "-R", f"127.0.0.1:{shares.RELAY_PORT}:127.0.0.1:{cfg['port']}", f"{RELAY_USER}@{env['vps']}"]
+                "-R", self.forward(), f"{RELAY_USER}@{env['vps']}"]
 
     def ready(self) -> bool:
         env = settings()
@@ -315,8 +347,7 @@ class Tunnel:
     async def apply(self):
         """Start, restart or stop it to match the settings."""
         await self.stop()
-        env = settings()
-        if env["tunnel"] and self.ready():
+        if self.enabled() and self.ready() and self.forward():
             self.task = asyncio.create_task(self._loop())
 
     async def stop(self):
@@ -349,7 +380,7 @@ class Tunnel:
                                if not ln.startswith("Warning: Permanently added"))[-300:]
                 self.error = msg or f"ssh exited ({rc})"
                 self.state = "down"
-                shares.log(f"relay tunnel down after {lived:.0f} s: {self.error}")
+                shares.log(f"{self.label} down after {lived:.0f} s: {self.error}")
                 delay = 5 if lived > 120 else min(delay * 2, 120)
                 await asyncio.sleep(delay)
         finally:
@@ -366,10 +397,23 @@ class Tunnel:
         await asyncio.sleep(6)
         if proc.returncode is None and proc is self.proc:
             self.state, self.error = "up", ""
-            shares.log("relay tunnel up")
+            shares.log(f"{self.label} up")
 
     def status(self) -> dict:
         return {"state": self.state, "error": self.error, "since": int(self.since)}
 
 
-tunnel = Tunnel()
+tunnel = Tunnel("relay tunnel", lambda: f"127.0.0.1:{shares.RELAY_PORT}:127.0.0.1:{shares.config()['port']}")
+build_target = {"to": None}          # (host, port) of the build host's sshd while Macs elsewhere may build
+
+
+def _build_forward() -> str | None:
+    if not build_target["to"]:
+        return None
+    h, p = build_target["to"]
+    return f"127.0.0.1:{BUILD_PORT}:{f'[{h}]' if ':' in h else h}:{p}"
+
+
+# its own ssh, so a VPS not yet set up for it (the script not run again) can't take sharing down;
+# and it runs whether or not the sharing tunnel is switched on
+build_tunnel = Tunnel("build tunnel", _build_forward, enabled=lambda: True)

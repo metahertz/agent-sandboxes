@@ -888,7 +888,7 @@
         <section class="card" id="builds-card">
           <div class="card-head"><h2>Apple builds</h2><span class="pill" id="bh-state">…</span></div>
           <p class="hint">Xcode builds for workspaces with Apple builds ticked. There are three parts: this host queues each job (a commit, tagged <code>build/&lt;id&gt;</code>); the <strong>build host</strong>, a plain git queue over ssh between this host and the Macs, keeps the jobs, logs and results (usually this machine, set up by <code>bin/install-buildhost</code>); and <strong>Mac workers</strong> connect out to it, take jobs and run each in a throwaway Tart VM (set up by <code>buildhost/install-worker</code>).</p>
-          <p class="hint">Nothing here can reach a Mac: Macs only connect out, so they can sleep or sit behind NAT and pick jobs up when back, and several can share the queue. Put the build host on another Linux host only if the Macs can't reach this machine's ssh port.</p>
+          <p class="hint">Nothing here can reach a Mac: Macs only connect out, so they can sleep or sit behind NAT and pick jobs up when back, and several can share the queue. A Mac on another network can come in through the sharing relay's VPS (<em>Macs on other networks</em>, below), so the build host can stay on this machine.</p>
           <form id="bh-form" class="b-form">
             <div class="row">
               <label>Build host <input name="host" placeholder="aiogit@127.0.0.1" autocomplete="off" spellcheck="false"></label>
@@ -915,6 +915,16 @@
             <h3>3. A workspace</h3>
             <p class="hint">Tick <em>Apple builds</em> on its Access tab and restart its agent.</p>
           </details>
+          <div class="card-head bh-remote-head"><h3>Macs on other networks</h3><span class="pill" id="bh-remote-state" hidden></span></div>
+          <p class="hint">A Mac somewhere else (another home, an office) reaches the build host through the sharing relay's VPS: a second tunnel from this host carries the build host's ssh port to the VPS, and each Mac comes in through a jump account there that may open that one port and nothing else, with its own worker key. The VPS passes ssh along and never sees the code or the results. Nothing on this network or the Mac's opens a port.</p>
+          <label class="check"><input type="checkbox" id="bh-remote"> Let Macs on other networks build, through the VPS</label>
+          <p class="hint" id="bh-remote-why" hidden></p>
+          <div id="bh-remote-steps" hidden>
+            <p class="hint"><strong>1.</strong> Run the VPS script again (<a href="#~settings">Settings → Sharing relay</a>): it opens the build tunnel's port and adds the jump account with your workers' keys. <strong>Run it again after adding or removing a worker.</strong></p>
+            <p class="hint"><strong>2.</strong> On the Mac, after downloading the worker (step 2 above), install it with this command instead. It pins the VPS's and the build host's keys, and gives the VMs <code>--net-softnet</code> (off that network's LAN):</p>
+            <div class="bh-cmd"><code id="bh-cmd-remote"></code> <button class="btn" type="button" data-copy>Copy</button></div>
+            <p class="hint"><strong>3.</strong> Add the key it prints under <em>Mac workers</em> below, then do step 1 again.</p>
+          </div>
           <h3>Mac workers</h3>
           <div class="keylist" id="bh-workers"></div>
           <form id="bh-add" class="b-form">

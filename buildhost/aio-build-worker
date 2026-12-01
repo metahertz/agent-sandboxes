@@ -50,10 +50,12 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "3"
+VERSION = "4"
 CONFIG = Path(os.environ.get("AIO_BUILD_CONFIG", "~/.aio-build/config.json")).expanduser()
 DEFAULTS = {
     "name": "", "host": "", "port": 22,
+    "jump": "", "jump_port": 22,        # a Mac elsewhere: aio-buildjump@<VPS> (the sharing relay's VPS)
+    "pinned": False,                    # known_hosts holds the hosts' keys from the installer: no trust on first use
     "key": "~/.aio-build/worker_ed25519", "known_hosts": "~/.aio-build/known_hosts",
     "image": "ghcr.io/cirruslabs/macos-sequoia-xcode:latest",
     "max_vms": 1,                       # Apple's licence: at most 2 macOS VMs per Mac
@@ -167,13 +169,23 @@ class Worker:
         self.cfg = cfg
         self.name = cfg["name"]
         self.user_host = cfg["host"]
-        self.ssh_base = ["ssh", "-i", str(Path(cfg["key"]).expanduser()), "-o", "IdentitiesOnly=yes",
-                         "-o", f"UserKnownHostsFile={Path(cfg['known_hosts']).expanduser()}",
-                         "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes",
-                         "-o", "ServerAliveInterval=30", "-p", str(cfg["port"]), *cfg["ssh_args"]]
+        key, known = str(Path(cfg["key"]).expanduser()), str(Path(cfg["known_hosts"]).expanduser())
+        common = ["-i", key, "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={known}",
+                  "-o", f"StrictHostKeyChecking={'yes' if cfg['pinned'] else 'accept-new'}", "-o", "BatchMode=yes",
+                  "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4"]
+        # One connection for the polls, heartbeats, logs and git (a WAN or jump-host
+        # handshake per poll adds up); it's set up again by whichever ssh needs it next.
+        ctl = str(Path(cfg["work"]).expanduser().parent / "ctl-%C")
+        self.ssh_base = ["ssh", *common, "-o", "ControlMaster=auto", "-o", f"ControlPath={ctl}",
+                         "-o", "ControlPersist=120", "-p", str(cfg["port"]), *cfg["ssh_args"]]
+        if cfg["jump"]:
+            # Through the relay's VPS: its jump account may only open the build tunnel's port
+            proxy = ["ssh", *common, "-p", str(cfg["jump_port"]), *cfg["ssh_args"], "-W", "%h:%p", cfg["jump"]]
+            self.ssh_base[1:1] = ["-o", "ProxyCommand=" + " ".join(shlex.quote(x) for x in proxy)]
         self.git_env = {**os.environ, "GIT_SSH_COMMAND": " ".join(shlex.quote(x) for x in self.ssh_base),
                         "GIT_TERMINAL_PROMPT": "0"}
         self.running: dict[tuple[str, str], threading.Event] = {}
+        self.cache_locks: dict[str, threading.Lock] = {}
         self.lock = threading.Lock()
         self.work = Path(cfg["work"]).expanduser()
         self.facts = {"host": socket.gethostname(), "version": VERSION, "image": cfg["image"],
@@ -194,6 +206,21 @@ class Worker:
         if p.returncode != 0:
             raise RuntimeError(p.stderr.decode(errors="replace").strip() or f"ssh {cmd[0]} failed")
         return p.stdout
+
+    def retry(self, what: str, fn, tries: int, say=None):
+        """fn() until it works: a Mac on another network loses its link now and then.
+        Waits 10, 20, 40… s, at most 5 min apart."""
+        for i in range(tries):
+            try:
+                return fn()
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                if i == tries - 1:
+                    raise
+                wait = min(10 * 2 ** i, 300)
+                msg = f"{what} failed ({str(e).strip()[:200]}); trying again in {wait} s"
+                say(f"== {msg}") if say else None
+                log(msg)
+                time.sleep(wait)
 
     def repo_url(self, ws: str) -> str:
         user, _, host = self.user_host.rpartition("@")
@@ -343,10 +370,25 @@ class Worker:
         full_log = workdir / "build.log"
         logf = full_log.open("ab")
 
+        def open_progress():
+            return subprocess.Popen(self.ssh_base + [self.user_host, f"progress {ws} {jid}"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        progress_at = [time.time()]
+
         def say(line: str):
+            nonlocal progress
             data = (line.rstrip("\n") + "\n").encode(errors="replace")
             logf.write(data)
             tail.append(line.rstrip("\n"))
+            # the live log: opened again (it appends) if the link dropped, at most every 30 s;
+            # lines meanwhile are only in the result's build.log
+            if progress and progress.poll() is not None and time.time() - progress_at[0] > 30:
+                progress_at[0] = time.time()
+                try:
+                    progress = open_progress()
+                except OSError:
+                    pass
             if progress and progress.poll() is None:
                 try:
                     progress.stdin.write(data)
@@ -355,8 +397,7 @@ class Worker:
                     pass
 
         try:
-            progress = subprocess.Popen(self.ssh_base + [self.user_host, f"progress {ws} {jid}"],
-                                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            progress = open_progress()
             bad = check(job, spec)
             if bad:
                 raise JobError(f"refusing the job: {bad}")
@@ -416,6 +457,9 @@ class Worker:
             xv = next((x for x in tail if x.startswith("Xcode ")), "")
             summary["xcode"] = xv
             say(f"== {summary['status']} (exit {rc})")
+            self.tart("stop", vm, check=False, timeout=120)     # its output is on the Mac: no need to keep it
+            vm_proc.wait(60) if vm_proc.poll() is None else None
+            vm_proc = None
             self.publish(ws, jid, out, summary, full_log, logf, say)
         except Exception as e:      # noqa: BLE001 - anything: report it as the job's result
             summary["error"] = str(e)[:2000]
@@ -442,13 +486,39 @@ class Worker:
             log(f"{ws}/{jid}: {summary['status']}")
 
     def fetch(self, ws: str, jid: str, commit: str, src: Path):
+        """The commit, by way of a cache of the workspace's repo on this Mac: only
+        what's new crosses the network, then a local copy (no alternates: the VM
+        sees the checkout alone)."""
         src.mkdir()
+        cache = self.work.parent / "cache" / f"{ws}.git"
+        with self.cache_locks.setdefault(ws, threading.Lock()):
+            if not cache.is_dir():
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["git", "init", "-q", "--bare", str(cache)], check=True)
+            c = ["git", "-C", str(cache), "-c", "core.hooksPath=/dev/null"]
+            def get():
+                p = subprocess.run([*c, "fetch", "-q", "--no-tags", self.repo_url(ws),
+                                    f"+refs/tags/build/{jid}:refs/aio/{jid}"],
+                                   env=self.git_env, capture_output=True, text=True, timeout=1800)
+                if p.returncode != 0:
+                    raise RuntimeError(f"git fetch: {p.stderr.strip()[:500]}")
+            try:
+                self.retry("fetching the commit", get, 3)
+            except RuntimeError as e:
+                raise JobError(str(e))
         g = ["git", "-C", str(src), "-c", "core.hooksPath=/dev/null"]
         subprocess.run([*g, "init", "-q"], check=True)
-        p = subprocess.run([*g, "fetch", "-q", "--no-tags", self.repo_url(ws), f"refs/tags/build/{jid}"],
-                           env=self.git_env, capture_output=True, text=True, timeout=1800)
+        p = subprocess.run([*g, "fetch", "-q", "--no-tags", str(cache), f"refs/aio/{jid}"],
+                           capture_output=True, text=True, timeout=1800)
+        # the newest 20 jobs' commits stay as refs: what the next fetch already has (git's own gc
+        # drops the rest in time)
+        old = subprocess.run(["git", "-C", str(cache), "for-each-ref", "--sort=-creatordate", "--format=%(refname)",
+                              "refs/aio/"], capture_output=True, text=True).stdout.split()[20:]
+        if old:
+            subprocess.run(["git", "-C", str(cache), "update-ref", "--stdin"],
+                           input="".join(f"delete {r}\n" for r in old), capture_output=True, text=True)
         if p.returncode != 0:
-            raise JobError(f"git fetch: {p.stderr.strip()[:500]}")
+            raise JobError(f"git fetch (from the cache): {p.stderr.strip()[:500]}")
         subprocess.run([*g, "-c", "advice.detachedHead=false", "checkout", "-q", "--detach", f"{commit}"],
                        check=True, timeout=600)
         subprocess.run([*g, "submodule", "update", "--init", "--recursive", "-q"], env=self.git_env,
@@ -478,7 +548,8 @@ class Worker:
                 if data is None:
                     continue
                 try:
-                    self.ssh("artifact", ws, jid, name, input=data, timeout=3600)
+                    self.retry(f"uploading {name}", lambda: self.ssh("artifact", ws, jid, name, input=data,
+                                                                     timeout=3600), 4, say)
                     summary.setdefault("artifacts", []).append(name)
                     say(f"== uploaded {name}")
                 except (RuntimeError, OSError, subprocess.SubprocessError) as e:
@@ -492,7 +563,8 @@ class Worker:
                         (res / "test-summary.json").write_bytes(ts)
                     if n := copy_screenshots(out_fd, res / "screenshots"):
                         say(f"== {n} screenshot(s)")
-                self.push_result(ws, jid, res, summary)
+                # ~45 min of tries: the result is the job's record, worth waiting for the link
+                self.retry("pushing the result", lambda: self.push_result(ws, jid, res, summary), 12, say)
             finally:
                 shutil.rmtree(res, ignore_errors=True)
         finally:
@@ -503,9 +575,10 @@ class Worker:
         (res / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         g = ["git", "-C", str(res), "-c", "core.hooksPath=/dev/null", "-c", f"user.name=aio-worker-{self.name}",
              "-c", "user.email=worker@agent-sandboxes.invalid"]
-        subprocess.run([*g, "init", "-q"], check=True)
-        subprocess.run([*g, "add", "-A"], check=True)
-        subprocess.run([*g, "commit", "-q", "-m", f"result of build/{jid}: {summary['status']}"], check=True)
+        if not (res / ".git").exists():          # tried before: the commit is there, only the push failed
+            subprocess.run([*g, "init", "-q"], check=True)
+            subprocess.run([*g, "add", "-A"], check=True)
+            subprocess.run([*g, "commit", "-q", "-m", f"result of build/{jid}: {summary['status']}"], check=True)
         p = subprocess.run([*g, "push", "-q", self.repo_url(ws), f"HEAD:refs/results/{jid}"],
                            env=self.git_env, capture_output=True, text=True, timeout=600)
         if p.returncode != 0:

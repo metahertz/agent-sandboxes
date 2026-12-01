@@ -660,13 +660,53 @@ with the commands filled in and downloads of the installers for another build ho
    Mac workers*. Then `tart pull` the image once.
 4. Tick *Apple builds* in a workspace's Access tab and restart its agent.
 
+**Macs on other networks** (another home, an office): they come in through the
+[sharing relay](#sharing-a-workspace)'s VPS, so neither network opens a port and the build
+host stays on this machine.
+
+```
+Mac --ssh, worker key--> aio-buildjump@VPS --may only open 127.0.0.1:18422-->
+    --second reverse tunnel, run by the UI--> the build host's sshd (aiogit's forced commands)
+```
+
+- **What the VPS sees:** it passes ssh along, end to end between the Mac and the build host. It
+  never sees the code, logs, results or signing keys.
+- **Setup** (*Build workers → Apple builds → Macs on other networks*; the sharing relay must be
+  set up first):
+  1. Tick *Let Macs on other networks build*. The UI opens a second tunnel to the VPS, carrying
+     the build host's ssh port to the VPS's `127.0.0.1:18422`. It has its own ssh, so a VPS
+     that isn't ready for it yet can't take sharing down.
+  2. Run the VPS script again (*Settings → Sharing relay*). The tunnel's key may now listen on
+     18422 too. The script adds the user `aio-buildjump` with each worker's key, which may
+     only open `127.0.0.1:18422`: no shell, no listening, nothing else
+     (`restrict,port-forwarding,permitopen=…` and a `Match` block with
+     `AllowTcpForwarding local`, `PermitListen none`; the script checks what sshd makes of it).
+  3. On the Mac, install the worker with the command the card shows. It passes `--jump
+     aio-buildjump@<VPS>`, and `--known-hosts`: the VPS's and the build host's keys as this
+     host pinned them, so the Mac never trusts a key on first contact. It also sets
+     `--net-softnet` in `run_args`, keeping the VMs off that network's LAN.
+  4. Add the key it prints under *Mac workers*, and **run the VPS script again**. Do that
+     after every worker you add or remove: the jump account only knows the keys in the
+     script.
+- **On a slower or flakier link** (every worker does this, wherever it is):
+  - It keeps one ssh connection for its polls, heartbeats, logs and git (`ControlMaster`).
+  - It reopens the live log if the connection drops; lines from the gap are still in the
+    result's `build.log`.
+  - It retries uploads (4 tries) and the result (12, about 45 minutes), and stops the VM
+    first so a long wait doesn't hold it.
+  - It keeps a copy of each workspace's repo in `~/.aio-build/cache/`, so only new commits
+    cross the network. The checkout is a separate local copy, so the VM sees nothing else.
+
 The Mac's settings are in `~/.aio-build/config.json`:
 
 - `image`
 - `max_vms`
 - `run_args`, e.g. `--net-softnet` to keep VMs off your LAN
 - `vm_env`, e.g. a proxy for package downloads
-- `ssh_args`
+- `ssh_args` (for the jump host too, if there is one)
+- `jump`, `jump_port`: set by `install-worker --jump`
+- `pinned`: `known_hosts` came from the UI. Then ssh refuses any other host key, instead of
+  trusting one on first contact.
 
 What a build may reach on the network is the Mac's and Tart's to decide. The agent-sandboxes
 allowlist doesn't cover the VM.
@@ -958,6 +998,9 @@ The VPS script:
   - It ends by checking what sshd will really do for `aio-relay`, and prints
     the installed key's fingerprint to compare with *Tunnel key* in Settings.
   - It's safe to run again, e.g. after changing the names.
+- **With Macs on other networks on** (*Build workers*), it also lets the tunnel's key listen on
+  18422, and sets up `aio-buildjump` for the Mac workers in the same way. See
+  [Apple builds](#apple-builds).
 - **Installs Caddy** with a site for both names. Caddy gets Let's Encrypt
   certificates and passes the guest's address on in `X-Forwarded-For` (its default).
   - It's added as `/etc/caddy/aio-share.caddy` plus an `import` line; your
