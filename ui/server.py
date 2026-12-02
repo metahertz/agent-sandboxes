@@ -78,6 +78,7 @@ HERMES_LOCK = ROOT / "hermes.lock"
 HERMES_OPT = ROOT / "opt" / "hermes"              # bin/install-hermes: read-only inside the sandboxes
 HERMES_BIN = HERMES_OPT / "hermes-agent" / ".hermes" / "bin" / "hermes"
 GOOGLE_TOKEN = ROOT / "bin" / "google-token"      # nono's proxy runs it for Google grants
+GITHUB_APP_TOKEN = ROOT / "bin" / "github-app-token"   # ... and this for GitHub App installation tokens
 MCP_TEMPLATE = ROOT / "mcp.json.template"
 CLAUDE_MD_DEFAULT = ROOT / "ui" / "claude-md-additions.md"   # sandbox notes for workspaces' CLAUDE.md
 CLAUDE_MD_CUSTOM = ROOT / "state" / "claude-md-additions.md"  # the Settings page's edited copy
@@ -1118,6 +1119,11 @@ TOKEN_SERVICES = {
                    "env_var": "OPENROUTER_API_KEY"},
     # The Bot API carries the token in the path (/bot<token>/method): nono swaps
     # the placeholder there. Hermes' gateway uses it through its base_url.
+    # A GitHub App's private key never goes in: nono's proxy asks
+    # bin/github-app-token for an installation token (an hour; cached 50 min),
+    # narrowed to the token's repositories and permissions if it has them.
+    "github-app": {"label": "GitHub App (short-lived installation tokens)", "upstream": "https://api.github.com",
+                   "inject_header": "Authorization", "credential_format": "Bearer {}", "env_var": "GITHUB_TOKEN"},
     "telegram": {"label": "Telegram Bot API", "upstream": "https://api.telegram.org",
                  "inject_mode": "url_path", "path_pattern": "/bot{}/",
                  "inject_header": "", "credential_format": "{}", "env_var": "TELEGRAM_BOT_TOKEN"},
@@ -1148,7 +1154,10 @@ ROUTE_EXTRAS = ("endpoint_rules", "inject_mode", "query_param_name", "path_patte
 # Authorization header (client IDs in a query parameter, bot tokens in the
 # path, client_id:secret as Basic auth). There's no body substitution.
 INJECT_MODES = {"header": "a header", "query_param": "a query parameter", "url_path": "the URL path",
-                "basic_auth": "HTTP Basic auth"}
+                "basic_auth": "HTTP Basic auth", "oauth2": "an OAuth2 access token (client credentials)"}
+GITHUB_APP_TTL = 50 * 60                      # installation tokens last an hour
+GH_PERMISSION_RE = re.compile(r"^[a-z_]{2,40}:(read|write|admin)$")
+GH_REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 ASC_CACHE_TTL = 15 * 60                       # asc-token's JWTs last 19 minutes
 ASC_KEY_ID_RE = re.compile(r"^[A-Z0-9]{8,12}$")
 ASC_ISSUER_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -1466,6 +1475,10 @@ def sent_as(meta: dict) -> str:
         return f"path {meta['path_pattern']}"
     if mode == "basic_auth":
         return "Basic auth"
+    if mode == "oauth2":
+        return "OAuth2 access token (client credentials)"
+    if meta["service"] == "github-app":
+        return "installation token, Bearer"
     return f"{meta['inject_header']}: {meta['credential_format']}"
 
 
@@ -1562,7 +1575,8 @@ def add_token(body: dict) -> dict:
 
 # What a token's listing may show of its settings (never the value)
 TOKEN_SETTINGS = ("inject_mode", "inject_header", "credential_format", "query_param_name", "path_pattern",
-                  "key_id", "issuer_id", "preset", "account", "gmail_label", "rules")
+                  "key_id", "issuer_id", "preset", "account", "gmail_label", "rules", "app_id", "installation_id",
+                  "repositories", "permissions", "oauth2")
 
 
 async def edit_token(tid: str, body: dict) -> dict:
@@ -1681,6 +1695,27 @@ def token_from_body(tid: str, body: dict, secret: str) -> tuple[dict, str]:
         if rules := netpolicy.clean_rules(rules, netpolicy.RULE_PRESETS["appstoreconnect"]):
             meta["rules"] = rules
         return meta, secret
+    if service == "github-app":
+        g = body.get("github_app", {}) or {}
+        app_id, inst = str(g.get("app_id", "")).strip(), str(g.get("installation_id", "")).strip()
+        if not re.fullmatch(r"[0-9]{1,12}|Iv[0-9a-zA-Z.]{4,40}", app_id):
+            raise ValueError("App ID: the number (or Client ID, Iv1…) on the App's settings page")
+        if not re.fullmatch(r"[0-9]{1,15}", inst):
+            raise ValueError("Installation ID: the number at the end of the installation's settings URL "
+                             "(github.com/settings/installations/<ID>)")
+        repos = [x for x in re.split(r"[\s,]+", str(g.get("repositories", "") or "")) if x]
+        if len(repos) > 100 or not all(GH_REPO_RE.match(x) for x in repos):
+            raise ValueError("Repositories: names only (not owner/name), separated by commas; at most 100")
+        perms = [x for x in re.split(r"[\s,]+", str(g.get("permissions", "") or "")) if x]
+        if not all(GH_PERMISSION_RE.match(x) for x in perms):
+            raise ValueError("Permissions: name:read or name:write, e.g. contents:read, issues:write")
+        secret = check_rsa_key(secret)
+        meta = {"service": service, **TOKEN_SERVICES[service], "app_id": app_id, "installation_id": inst,
+                "repositories": repos, "permissions": dict(x.split(":") for x in perms)}
+        meta["label"] = f"GitHub App {app_id}" + (f" ({', '.join(repos)})" if repos else "")
+        if rules := netpolicy.clean_rules(body.get("rules"), netpolicy.RULE_PRESETS.get(service)):
+            meta["rules"] = rules
+        return meta, secret
     if not secret or len(secret) > 8192 or any(c in secret for c in "\r\n\0"):
         raise ValueError("Paste the token (single line)")
     if service in SUBST_SERVICES and len(secret) < 20:
@@ -1723,6 +1758,17 @@ def token_from_body(tid: str, body: dict, secret: str) -> tuple[dict, str]:
     return meta, secret
 
 
+def check_rsa_key(pem: str) -> str:
+    """A GitHub App's private key: an RSA key in PEM that openssl can sign with."""
+    pem = pem.strip().replace("\r\n", "\n") + "\n"
+    if not pem.startswith(("-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----")) or len(pem) > 8192:
+        raise ValueError("The App's private key: the .pem file's contents (-----BEGIN RSA PRIVATE KEY----- …)")
+    p = subprocess.run(["openssl", "pkey", "-noout", "-text"], input=pem.encode(), capture_output=True, timeout=15)
+    if p.returncode != 0 or b"Private-Key" not in p.stdout or b"modulus" not in p.stdout.lower():
+        raise ValueError("That isn't an RSA private key (GitHub's .pem)")
+    return pem
+
+
 def check_env_name(v) -> str:
     env = str(v).strip().upper()
     if not ENV_RE.match(env):
@@ -1748,7 +1794,24 @@ def custom_injection(c: dict, secret: str) -> dict:
     """Where nono's proxy swaps the placeholder for the real value."""
     mode = str(c.get("mode") or "header")
     if mode not in INJECT_MODES:
-        raise ValueError("Sent as: a header, a query parameter, the URL path or Basic auth")
+        raise ValueError("Sent as: a header, a query parameter, the URL path, Basic auth or OAuth2")
+    if mode == "oauth2":
+        # nono's proxy exchanges the client secret (the stored value) for access tokens itself
+        u = urllib.parse.urlsplit(str(c.get("token_url") or "").strip())
+        if not (u.scheme == "https" and u.hostname) or u.username or u.password or u.fragment:
+            raise ValueError("Token URL: the provider's https:// token endpoint")
+        cid = str(c.get("client_id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9._~@:/+=-]{1,300}", cid):
+            raise ValueError("Client ID: as the provider shows it")
+        scope = " ".join(str(c.get("scope") or "").split())
+        if len(scope) > 1000 or any(ch in scope for ch in "\"'\\"):
+            raise ValueError("Scope: space-separated scopes")
+        if not netpolicy.nono_caps()["rules"]:
+            caps = netpolicy.nono_caps()
+            raise ValueError(f"OAuth2 tokens need nono {caps['need']} or later (this host has "
+                             f"{caps['version'] or 'none'}): run bin/update-host")
+        return {"inject_mode": "oauth2", "inject_header": "Authorization", "credential_format": "Bearer {}",
+                "oauth2": {"token_url": urllib.parse.urlunsplit(u), "client_id": cid, "scope": scope}}
     if mode == "header":
         header = str(c.get("header") or "Authorization").strip()
         fmt = str(c.get("format") or "Bearer {}").strip()
@@ -2125,6 +2188,20 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
             "inject_header": meta["inject_header"], "credential_format": meta["credential_format"],
             "env_var": meta["env_var"]}
         creds[route].update({k: meta[k] for k in ROUTE_EXTRAS if meta.get(k)})
+        if meta.get("inject_mode") == "oauth2":
+            # nono's proxy fetches and refreshes the access token with the client secret
+            del creds[route]["credential_key"], creds[route]["inject_mode"]
+            o = meta["oauth2"]
+            creds[route]["auth"] = {"token_url": o["token_url"], "client_id": o["client_id"],
+                                    "client_secret": f"file://{TOKEN_POOL / tid}",
+                                    **({"scope": o["scope"]} if o["scope"] else {})}
+        if meta["service"] == "github-app":
+            # An installation token minted outside the sandbox; gh wants a ghs_ placeholder
+            creds[route]["credential_key"] = f"cmd://{route}"
+            capture[route] = {"command": ["/usr/bin/python3", "-I", str(GITHUB_APP_TOKEN), tid],
+                              "timeout_secs": 20, "cache_ttl_secs": GITHUB_APP_TTL}
+            if netpolicy.nono_caps()["rules"]:
+                creds[route]["phantom_format"] = "ghs_{}"
         if (rules := meta.get("rules")) and rules["mode"] == "enforce":
             creds[route].pop("endpoint_rules", None)
             key, val = netpolicy.route_rules(rules, netpolicy.RULE_PRESETS.get(meta["service"]),

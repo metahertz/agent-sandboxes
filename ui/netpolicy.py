@@ -114,6 +114,8 @@ RULE_PRESETS: dict[str, dict[str, dict]] = {
     },
 }
 
+RULE_PRESETS["github-app"] = RULE_PRESETS["github"]
+
 
 def parse_rule(line: str) -> tuple[str, str]:
     """'GET /repos/*/issues/**' or '/v1/**' (any method) -> (METHOD or *, path)."""

@@ -2063,9 +2063,17 @@ function editToken(t) {
     f.format.value = st.credential_format || "";
     f.param.value = st.query_param_name || "";
     f.path.value = st.path_pattern || "";
+    f.token_url.value = st.oauth2?.token_url || "";
+    f.client_id.value = st.oauth2?.client_id || "";
+    f.scope.value = st.oauth2?.scope || "";
   } else if (t.service === "plain") {
     f.plain_env.value = t.env_var;
     f.plain_note.value = t.label === "Plain value" ? "" : t.label;
+  } else if (t.service === "github-app") {
+    f.gh_app_id.value = st.app_id || "";
+    f.gh_installation_id.value = st.installation_id || "";
+    f.gh_repositories.value = (st.repositories || []).join(", ");
+    f.gh_permissions.value = Object.entries(st.permissions || {}).map(([k, v]) => `${k}:${v}`).join(", ");
   } else if (t.service === "appstoreconnect") {
     f.asc_key_id.value = st.key_id || "";
     f.asc_issuer_id.value = st.issuer_id || "";
@@ -2108,29 +2116,34 @@ $("#add-ssh").addEventListener("change", (ev) => { if (ev.target.name === "how")
 const baseUrlVar = (id) => `POOL_${id.replace(/-/g, "_").toUpperCase()}_BASE_URL`;
 
 function tokServiceChanged() {
-  const v = $("#tok-service").value, asc = v === "appstoreconnect";
+  const v = $("#tok-service").value, asc = v === "appstoreconnect", ghapp = v === "github-app";
+  $("#tok-ghapp").hidden = !ghapp;
   $("#tok-custom").hidden = v !== "custom";
   $("#tok-plain").hidden = v !== "plain";
   $("#tok-asc").hidden = !asc;
   const google = v === "google";
   if (google !== !$("#tok-google").hidden) showGoogleFields(google);
   $("#tok-edit-hint").hidden = !poolEditing.tokens || google;
-  $("#tok-secret").hidden = asc || google;
+  $("#tok-secret").hidden = asc || google || ghapp;
+  if (ghapp) $("#add-tokens").elements.secret.required = false;
   if (!poolEditing.tokens) tokRulesPresets(v, "");
   tokRulesChanged();
-  $("#add-tokens").elements.secret.required = !asc && !google && !poolEditing.tokens;
+  $("#add-tokens").elements.secret.required = !asc && !google && !ghapp && !poolEditing.tokens;
   tokModeChanged();
 }
 function tokModeChanged() {
   const mode = $("#tok-mode").value;
   $$("#tok-custom [data-mode]").forEach((x) => { x.hidden = x.dataset.mode !== mode; });
   const basic = $("#tok-service").value === "custom" && mode === "basic_auth";
+  const oauth2 = $("#tok-service").value === "custom" && mode === "oauth2";
   const plain = $("#tok-service").value === "plain";
-  $("#tok-secret-label").textContent = basic ? "Value (username:password)" : plain ? "Value" : "Token";
+  $("#tok-secret-label").textContent = basic ? "Value (username:password)" : oauth2 ? "Client secret" : plain ? "Value" : "Token";
   $("#add-tokens").elements.secret.type = plain ? "text" : "password";
   $("#add-tokens").elements.secret.placeholder = poolEditing.tokens ? "(unchanged)" : basic ? "client_id:client_secret" : "";
   $("#add-tokens").elements.asc_p8.placeholder = poolEditing.tokens ? "(unchanged: pick a new .p8 to replace it)"
     : "-----BEGIN PRIVATE KEY----- … (or pick the file above)";
+  $("#add-tokens").elements.gh_pem.placeholder = poolEditing.tokens ? "(unchanged: pick a new .pem to replace it)"
+    : "-----BEGIN RSA PRIVATE KEY----- … (or pick the file above)";
 }
 $("#tok-mode").addEventListener("change", tokModeChanged);
 
@@ -2222,6 +2235,10 @@ async function tokRulesTest() {
 $("#tok-rules").addEventListener("input", tokRulesChanged);
 $("#tok-rules").addEventListener("change", tokRulesChanged);
 $("#tok-service").addEventListener("change", tokServiceChanged);
+$("#add-tokens").elements.gh_file.addEventListener("change", async (ev) => {
+  const file = ev.target.files[0];
+  if (file) $("#add-tokens").elements.gh_pem.value = await file.text();
+});
 $("#add-tokens").elements.asc_file.addEventListener("change", async (ev) => {
   const file = ev.target.files[0];
   if (file) $("#add-tokens").elements.asc_p8.value = await file.text();
@@ -2267,15 +2284,19 @@ $("#add-tokens").addEventListener("submit", (ev) => {
   ev.preventDefault();
   const f = ev.currentTarget.elements;
   const service = f.service.value;
-  const asc = service === "appstoreconnect";
+  const asc = service === "appstoreconnect", ghapp = service === "github-app";
   const label = $("#tok-g-label");
-  submitAdd(ev.currentTarget, "pool/tokens", { id: f.id.value.trim(), service, secret: asc ? f.asc_p8.value : f.secret.value,
+  submitAdd(ev.currentTarget, "pool/tokens", { id: f.id.value.trim(), service,
+    secret: asc ? f.asc_p8.value : ghapp ? f.gh_pem.value : f.secret.value,
+    github_app: ghapp ? { app_id: f.gh_app_id.value.trim(), installation_id: f.gh_installation_id.value.trim(),
+      repositories: f.gh_repositories.value, permissions: f.gh_permissions.value } : undefined,
     plain: service === "plain" ? { env_var: f.plain_env.value.trim(), note: f.plain_note.value.trim() } : undefined,
     google: service === "google" ? { account: f.g_account.value, preset: f.g_preset.value,
       label: label.value, label_name: label.selectedOptions[0]?.textContent || "" } : undefined,
     asc: asc ? { key_id: f.asc_key_id.value.trim(), issuer_id: f.asc_issuer_id.value.trim(), preset: f.asc_preset.value } : undefined,
     custom: service === "custom" ? { upstream: f.upstream.value.trim(), env_var: f.env_var.value.trim(), mode: f.mode.value,
-      header: f.header.value.trim(), format: f.format.value.trim(), param: f.param.value.trim(), path: f.path.value.trim() } : undefined,
+      header: f.header.value.trim(), format: f.format.value.trim(), param: f.param.value.trim(), path: f.path.value.trim(),
+      token_url: f.token_url.value.trim(), client_id: f.client_id.value.trim(), scope: f.scope.value.trim() } : undefined,
     rules: NO_RULES_UI.has(service) ? undefined : tokRulesBody() },
     poolEditing.tokens);
 });

@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Print a current GitHub App installation token for one pool token.
+
+nono's proxy runs this (outside the sandbox, as you) for a workspace's GitHub
+App token: its credential_capture entry in the workspace profile names the
+pool token. The token goes into the upstream request only; the sandbox sees
+a placeholder. The App's private key (.pem) never leaves this host.
+Never prints anything else on stdout.
+
+    github-app-token <pool-token-id>
+
+It signs a JWT with the key (RS256, by openssl; 9 minutes, as GitHub allows
+10) and exchanges it for an installation token, which lasts an hour; the
+profile caches it for 50 minutes. The pool token's repositories and
+permissions, if set, narrow what the installation token may do.
+AIO_GITHUB_API overrides https://api.github.com (tests, GitHub Enterprise).
+"""
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(os.environ.get("AIO_ROOT", Path(__file__).resolve().parent.parent))
+POOL = ROOT / "secrets" / "tokens"
+API = os.environ.get("AIO_GITHUB_API", "https://api.github.com").rstrip("/")
+
+
+def b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def app_jwt(tid: str, meta: dict, now: int) -> str:
+    head = {"alg": "RS256", "typ": "JWT"}
+    body = {"iat": now - 60, "exp": now + 9 * 60, "iss": meta["app_id"]}   # 60 s back: clock drift
+    signing_input = f"{b64(json.dumps(head, separators=(',', ':')).encode())}." \
+                    f"{b64(json.dumps(body, separators=(',', ':')).encode())}"
+    p = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(POOL / tid)],
+                       input=signing_input.encode(), capture_output=True, timeout=15)
+    if p.returncode != 0:
+        raise ValueError("openssl couldn't sign with the key: " + p.stderr.decode(errors="replace").strip()[-200:])
+    return f"{signing_input}.{b64(p.stdout)}"
+
+
+def installation_token(tid: str, now: int | None = None) -> str:
+    if not re.match(r"^[a-z0-9][a-z0-9-]{0,39}$", tid):
+        raise ValueError("bad token id")
+    meta = json.loads((POOL / f"{tid}.json").read_text())
+    if meta.get("service") != "github-app":
+        raise ValueError(f"{tid} isn't a GitHub App token")
+    now = int(time.time()) if now is None else now
+    narrow = {}
+    if meta.get("repositories"):
+        narrow["repositories"] = meta["repositories"]
+    if meta.get("permissions"):
+        narrow["permissions"] = meta["permissions"]
+    req = urllib.request.Request(
+        f"{API}/app/installations/{meta['installation_id']}/access_tokens", method="POST",
+        data=json.dumps(narrow).encode(),
+        headers={"Authorization": f"Bearer {app_jwt(tid, meta, now)}", "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "agent-sandboxes",
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            out = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            why = json.loads(e.read()).get("message", "")
+        except ValueError:
+            why = ""
+        raise ValueError(f"GitHub said {e.code} {why}".strip()) from None
+    tok = out.get("token", "")
+    if not re.fullmatch(r"[A-Za-z0-9_]{20,255}", tok):
+        raise ValueError("GitHub's answer had no token")
+    return tok
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: github-app-token <pool-token-id>")
+    try:
+        tok = installation_token(sys.argv[1])
+    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as e:
+        print(f"github-app-token: {e}", file=sys.stderr)
+        sys.exit(1)
+    os.write(1, tok.encode() + b"\n")

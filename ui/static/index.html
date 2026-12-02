@@ -715,11 +715,16 @@
                 <option value="query_param">A query parameter</option>
                 <option value="url_path">Part of the URL path</option>
                 <option value="basic_auth">HTTP Basic auth</option>
+                <option value="oauth2">OAuth2 client credentials</option>
               </select></label>
               <label data-mode="header">Header <input name="header" placeholder="Authorization"></label>
               <label data-mode="header">Format <input name="format" placeholder="Bearer {}"></label>
               <label data-mode="query_param" hidden>Parameter <input name="param" placeholder="client_id"></label>
               <label data-mode="url_path" hidden>Path pattern <input name="path" placeholder="/bot{}/"></label>
+              <label data-mode="oauth2" hidden>Token URL <input name="token_url" placeholder="https://auth.example.com/oauth/token" autocomplete="off" spellcheck="false"></label>
+              <label data-mode="oauth2" hidden>Client ID <input name="client_id" autocomplete="off" spellcheck="false"></label>
+              <label data-mode="oauth2" hidden>Scope <input name="scope" placeholder="optional, space-separated" autocomplete="off" spellcheck="false"></label>
+              <p class="hint" data-mode="oauth2" hidden>The value below is the client secret. nono's proxy exchanges it for short-lived access tokens itself (OAuth2 client credentials), renews them, and sends them as <code>Authorization: Bearer</code>; the agent sees a placeholder.</p>
               <p class="hint">Not just bearer tokens: anything the API takes in a header (e.g. <code>X-Client-Id</code> with format <code>{}</code>), a query parameter (<code>?client_id=</code>), the URL path, or Basic auth (store <code>client_id:client_secret</code>). The agent only gets a placeholder, which the proxy swaps there and nowhere else: not in a request body, a file or a browser address.</p>
               <p class="hint">For an <code>http://</code> API, Claude calls <code>$POOL_&lt;NAME&gt;_BASE_URL</code> (e.g. <code>$POOL_GRAFANA_RO_BASE_URL/api/search</code>) instead of the real URL; the token is added on the way and travels unencrypted from this host to the API. HTTPS APIs work at their own URL too.</p>
             </div>
@@ -739,6 +744,19 @@
               </div>
               <label>The .p8 file <input type="file" name="asc_file" accept=".p8"></label>
               <textarea name="asc_p8" rows="5" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY----- … (or pick the file above)"></textarea>
+            </div>
+            <div id="tok-ghapp" hidden>
+              <p class="hint">A GitHub App instead of a personal token: the agent gets installation tokens that last an hour, made on this host from the App's private key for each workspace's requests (the key never enters a sandbox). Create the App (Settings → Developer settings → GitHub Apps) with only the permissions it needs, install it on the repositories, and download a private key.</p>
+              <div class="row">
+                <label>App ID <input name="gh_app_id" placeholder="123456" autocomplete="off" spellcheck="false"></label>
+                <label>Installation ID <input name="gh_installation_id" placeholder="from …/settings/installations/<ID>" autocomplete="off" spellcheck="false"></label>
+              </div>
+              <div class="row">
+                <label>Only these repositories <span class="muted">(optional; names, comma-separated)</span> <input name="gh_repositories" placeholder="web, api" autocomplete="off" spellcheck="false"></label>
+                <label>Only these permissions <span class="muted">(optional; at most the App's)</span> <input name="gh_permissions" placeholder="contents:read, issues:write" autocomplete="off" spellcheck="false"></label>
+              </div>
+              <label>The private key (.pem) <input type="file" name="gh_file" accept=".pem"></label>
+              <textarea name="gh_pem" rows="5" spellcheck="false" placeholder="-----BEGIN RSA PRIVATE KEY----- … (or pick the file above)"></textarea>
             </div>
             <div id="tok-google" hidden>
               <div class="row">
