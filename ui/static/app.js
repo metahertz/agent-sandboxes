@@ -1512,6 +1512,9 @@ function checkItem(name, value, checked, title, sub) {
 }
 
 const lines = (text) => text.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+// The allowlist: one entry per line; a line with a path (a rule: [METHOD] https://host/path) is kept whole
+const allowLines = (text) => text.split("\n").map((x) => x.trim()).filter(Boolean)
+  .flatMap((x) => (x.includes("/") ? [x] : lines(x)));
 
 let poolTokenIds = [];
 async function loadAccess() {
@@ -1542,6 +1545,7 @@ async function loadAccess() {
       el("label", { className: "check" }, el("input", { type: "radio", name: "mode", value: mode, checked: policy.network.mode === mode }),
         el("span", {}, el("strong", { textContent: mode }), " ", el("span", { className: "muted", textContent: desc })))));
     form.elements.allow.value = policy.network.allow.join("\n");
+    loadBlocked(w.name);
     form.elements.deny.value = policy.network.deny.join("\n");
     form.elements.listen.value = (policy.network.listen || []).join(", ");
     form.elements.memory.value = policy.limits.memory;
@@ -1623,7 +1627,7 @@ async function saveAccess(restart) {
     ssh_keys: $$('input[name="ssh"]:checked', form).map((i) => i.value),
     tokens,
     signing: $$('input[name="signing"]:checked', form).map((i) => i.value),
-    network: { mode: form.elements.mode?.value || "claude-code", allow: lines(form.elements.allow.value), deny: lines(form.elements.deny.value),
+    network: { mode: form.elements.mode?.value || "claude-code", allow: allowLines(form.elements.allow.value), deny: lines(form.elements.deny.value),
       container: form.elements.container.value || "open", listen: lines(form.elements.listen.value) },
     limits: { memory: form.elements.memory.value.trim(), pids: Number(form.elements.pids.value || 0),
       cpus: Number(form.elements.cpus.value || 0), disk: form.elements.disk.value.trim(),
@@ -1668,6 +1672,59 @@ async function saveAccess(restart) {
   await refresh();
 }
 $("#access-form").addEventListener("submit", (ev) => { ev.preventDefault(); saveAccess(false); });
+
+// ---- Recently blocked: what nono and the port filter refused, with one-click Allow
+const ago = (t) => {
+  const s = Math.max(0, Date.now() / 1000 - t);
+  return s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`;
+};
+const BLOCK_WHY = { host: "not on the allowlist", port: "port not allowed", path: "path not allowed" };
+const ignoredKey = (name) => `aio-blocked-ignored:${name}`;
+function ignoredBlocks(name) {
+  try { return new Set(JSON.parse(localStorage.getItem(ignoredKey(name)) || "[]")); } catch { return new Set(); }
+}
+async function loadBlocked(name) {
+  const box = $("#acc-blocked");
+  let res;
+  try { res = await api("GET", wsPath(name, "/blocked")); } catch (e) { box.replaceChildren(); return; }
+  if (current()?.name !== name) return;
+  const ignored = ignoredBlocks(name);
+  const rows = res.blocked.filter((r) => !ignored.has(`${r.host}:${r.port}:${r.why}`));
+  const head = el("h3", {}, "Recently blocked ", el("span", { className: "muted", textContent: `(last ${res.days} days)` }));
+  if (!rows.length) {
+    box.replaceChildren(head, el("p", { className: "hint", textContent: "Nothing was refused lately." }));
+    return;
+  }
+  const form = $("#access-form");
+  box.replaceChildren(head, ...rows.map((r) => {
+    const acts = el("div", { className: "acts" });
+    for (const entry of r.suggest) {
+      const b = el("button", { className: "btn", type: "button", textContent: `Allow ${entry}` });
+      const warn = r.warnings.filter((x) => x.entry === entry);
+      if (warn.length) b.title = warn.map((x) => x.why).join("; ");
+      if (warn.some((x) => x.level === "danger")) b.classList.add("danger");
+      b.addEventListener("click", () => {
+        const have = allowLines(form.elements.allow.value);
+        if (!have.includes(entry)) form.elements.allow.value = [...have, entry].join("\n");
+        saveAccess(false).then(() => loadBlocked(name));
+      });
+      acts.append(b);
+    }
+    const ig = el("button", { className: "btn ghost", type: "button", textContent: "Ignore" });
+    ig.addEventListener("click", () => {
+      const s = ignoredBlocks(name);
+      s.add(`${r.host}:${r.port}:${r.why}`);
+      try { localStorage.setItem(ignoredKey(name), JSON.stringify([...s].slice(-500))); } catch { /* private mode */ }
+      loadBlocked(name);
+    });
+    acts.append(ig);
+    return el("div", { className: "blocked-row" },
+      el("div", {}, el("strong", { className: "mono", textContent: r.port && r.why !== "host" ? `${r.host}:${r.port}` : r.host }),
+        el("div", { className: "muted", textContent: [BLOCK_WHY[r.why] || r.why, `${r.count}×`, ago(r.last), r.sources.join(", "),
+          r.why === "path" ? r.detail : ""].filter(Boolean).join(" · ") })),
+      acts);
+  }));
+}
 // Pool token services Hermes can use as its model provider
 const LLM_SERVICES = ["openrouter", "openai", "custom"];
 const NEW_LLM = "+new";

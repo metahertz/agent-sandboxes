@@ -424,3 +424,9 @@ dialog.lint-dialog { max-width: min(560px, calc(100vw - 32px)); border: 1px soli
 dialog.lint-dialog::backdrop { background: #0008; }
 dialog.lint-dialog h3 { margin: 0 0 10px; }
 dialog.lint-dialog .row { justify-content: flex-end; margin-top: 12px; }
+.blocked h3 { margin: 14px 0 6px; }
+.blocked-row { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 8px 0; border-top: 1px solid var(--line); }
+.blocked-row > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.blocked-row .acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.blocked-row .acts .btn { padding: 3px 10px; font-size: 12.5px; }
+@media (max-width: 760px) { .blocked-row { flex-direction: column; align-items: stretch; } .blocked-row .acts { justify-content: flex-start; } }

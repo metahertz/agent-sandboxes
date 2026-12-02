@@ -620,6 +620,8 @@ async def api(req: Request, w):
 
     if action == ["policy"] and m in ("GET", "PUT"):
         return await policy_api(ws, req, w)
+    if action == ["blocked"] and m == "GET":
+        return await send_json(w, await blocked(ws))
     if action == ["tags"] and m == "PUT":
         try:
             tags = clean_tags(json.loads(req.body or b"{}").get("tags"))
@@ -2492,6 +2494,73 @@ def policy_pending(ws: dict[str, str]) -> bool:
         return False
     except OSError:
         return True     # started before per-workspace profiles existed
+
+
+BLOCKED_DAYS = 3
+
+
+def allowed_now(pol: dict, host: str, port: int) -> bool:
+    """Whether the allowlist has since let this host (and port) through."""
+    for x in pol["network"]["allow"]:
+        if netpolicy.is_url_entry(x):
+            continue
+        h, lo, hi = parse_net_entry(x, "", True)
+        if (h == host or h.startswith("*.") and host.endswith(h[1:])) and (not lo or lo <= port <= hi):
+            return True
+    return False
+
+
+async def blocked(ws: dict[str, str]) -> dict:
+    """What the workspace was refused lately, by host and port: nono's
+    denials (its agent's log, and its container's or VM's proxy) and the port
+    filter's. Hosts the allowlist has let through since are left out."""
+    name = ws["WS_NAME"]
+    since = time.time() - BLOCKED_DAYS * 86400
+    pol = load_policy(name)
+    rows: dict[tuple, dict] = {}
+
+    def add(host: str, port: int, why: str, source: str, ts: float, detail: str = ""):
+        if not host or why == "host" and allowed_now(pol, host, port):
+            return
+        r = rows.setdefault((host, port, why), {"host": host, "port": port, "why": why, "count": 0, "last": 0,
+                                               "sources": [], "detail": detail})
+        r["count"] += 1
+        if ts >= r["last"]:
+            r["last"], r["detail"] = ts, detail or r["detail"]
+        if source not in r["sources"]:
+            r["sources"].append(source)
+
+    source = {"": "agent", "container": "vm" if is_microvm(ws) else "container"}
+    files = [NONO_LOGS / f"{name}.log", NONO_LOGS / f"{name}.container.log"]
+    for r in await asyncio.to_thread(netpolicy.tail_records, files, 1 << 20, since):
+        if r.get("decision") != "deny":
+            continue
+        host = str(r.get("target") or "").lower().strip("[]")
+        port = int(r.get("port") or (443 if r.get("method") else 0) or 0)
+        if r.get("method") and r.get("path"):
+            if r.get("route_id"):
+                continue        # a token's rules: Keys & tokens shows those
+            add(host, port, "path", source.get(r["log"].partition(".")[2], "agent"), r["ts"],
+                f"{r['method']} {r['path']}")
+        elif r.get("denial_category") in ("host_denied", None, "") or "allowlist" in str(r.get("reason", "")):
+            add(host, port, "host", source.get(r["log"].partition(".")[2], "agent"), r["ts"],
+                str(r.get("reason") or ""))
+        else:
+            add(host, port, r.get("denial_category") or "other", source.get(r["log"].partition(".")[2], "agent"),
+                r["ts"], str(r.get("reason") or ""))
+    res = await proxyd({"op": "denials", "name": name}, timeout=5)
+    for d in res.get("denials", []):
+        if d["ts"] >= since and not allowed_now(pol, d["host"], d["port"]):
+            add(d["host"], d["port"], "port", "port filter", d["ts"])
+    out = sorted(rows.values(), key=lambda r: -r["last"])[:100]
+    for r in out:
+        entry = r["host"] if r["why"] == "host" else format_net_entry(r["host"], r["port"], r["port"]) \
+            if r["why"] == "port" else ""
+        r["suggest"] = [x for x in dict.fromkeys(
+            [entry] if r["why"] == "port" else [r["host"], format_net_entry(r["host"], r["port"], r["port"])]
+            if r["why"] == "host" and r["port"] else [entry]) if x]
+        r["warnings"] = [x for e in r["suggest"] for x in netpolicy.lint_entry(e)]
+    return {"blocked": out, "days": BLOCKED_DAYS}
 
 
 async def policy_api(ws: dict[str, str], req: Request, w):

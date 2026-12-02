@@ -71,6 +71,7 @@ logged: set[tuple[str, str]] = set()
 denied: dict[str, int] = {}                     # port-filter denials per workspace since start
 # Requests with the tokens swapped here, per token: the token's audit view (ui/server.py)
 token_requests: dict[str, collections.deque] = {}
+denied_recent: dict[str, collections.deque] = {}  # the port filter's last denials, per workspace (Access tab)
 sync_lock = asyncio.Lock()
 
 
@@ -141,6 +142,8 @@ async def handle_egress(reader, w, name: str):
             pass
         if not egress_allowed(name, host, port):
             denied[name] = denied.get(name, 0) + 1
+            denied_recent.setdefault(name, collections.deque(maxlen=200)).append(
+                {"ts": time.time(), "host": host, "port": port})
             print(f"port-filter workspace={name} decision=deny host={host} port={port}", flush=True)
             w.write(f"HTTP/1.1 403 Forbidden: port {port} is not allowed for {host}\r\n\r\n".encode())
             return
@@ -855,6 +858,7 @@ async def sync(restart: list[str] = ()) -> dict[str, list[str]]:
             close_container_forwarder(name)
             stop_container_proxy(name)
             denied.pop(name, None)
+            denied_recent.pop(name, None)
         for key in [k for k in problems if k[0] and k[0] not in seen]:
             del problems[key]
             logged.discard(key)
@@ -887,6 +891,8 @@ async def handle_control(reader, w):
             res = {"ok": True, "errors": await sync(restart), "version": VERSION}
         elif req.get("op") == "status":
             res = status()
+        elif req.get("op") == "denials":
+            res = {"denials": list(denied_recent.get(str(req.get("name", "")), ()))}
         elif req.get("op") == "traffic":
             res = {"requests": list(token_requests.get(str(req.get("token", "")), ()))}
         else:
