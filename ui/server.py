@@ -2498,7 +2498,8 @@ async def policy_api(ws: dict[str, str], req: Request, w):
     name = ws["WS_NAME"]
     if req.method == "PUT":
         try:
-            pol = validate_policy(json.loads(req.body or b"{}"))
+            body = json.loads(req.body or b"{}")
+            pol = validate_policy(body)
             mine = set(listen_ports(pol))
             for o in all_ws():
                 if o["WS_NAME"] != name and (both := mine & set(listen_ports(load_policy(o["WS_NAME"])))):
@@ -2518,6 +2519,11 @@ async def policy_api(ws: dict[str, str], req: Request, w):
         except (ValueError, json.JSONDecodeError) as e:
             return await send_json(w, {"error": str(e)}, 400)
         old = load_policy(name)
+        # Edits that widen what the agent can reach: the riskiest need a second "yes"
+        warnings = netpolicy.lint(old, pol)
+        if any(x["level"] == "danger" for x in warnings) and body.get("confirm") is not True:
+            return await send_json(w, {"error": "This change widens what the agent can reach: confirm it",
+                                       "needsConfirm": True, "warnings": warnings}, 409)
         pol["tags"] = old["tags"]           # edited on their own (PUT …/tags)
         save_policy(name, pol)
         if old["ssh_keys"] != pol["ssh_keys"]:
@@ -2532,12 +2538,15 @@ async def policy_api(ws: dict[str, str], req: Request, w):
         else:
             notes = await apply_container_network(ws, old)
             notes += await apply_container_limits(ws, old, pol, notes)
+        if warnings:
+            print(f"policy workspace={name} widened: " + "; ".join(f"{x['entry']} ({x['level']})" for x in warnings),
+                  flush=True)
     else:
-        notes = []
+        notes, warnings = [], []
     rc, out, _ = await run(*TMUX, "list-panes", "-t", f"cl-{name}", "-F", "#{pane_dead}")
     running = rc == 0 and "0" in out.split()
     return await send_json(w, {"policy": load_policy(name), "pending": running and policy_pending(ws),
-                               "notes": notes,
+                               "notes": notes, "warnings": warnings,
                                "chatShares": shares.chat_guests(name) if ws_agent(ws) == "hermes" else []})
 
 

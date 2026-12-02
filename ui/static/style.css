@@ -419,3 +419,8 @@ body.no-hermes .hermes-feature { display: none !important; }
 p.lint { margin: 4px 0; padding: 6px 10px; border-radius: 6px; font-size: 13px; }
 p.lint.warn { background: color-mix(in srgb, var(--warn, #c90) 14%, transparent); }
 p.lint.danger { background: color-mix(in srgb, var(--bad, #c33) 16%, transparent); }
+dialog.lint-dialog { max-width: min(560px, calc(100vw - 32px)); border: 1px solid var(--line); border-radius: var(--radius, 10px);
+  background: var(--surface); color: var(--fg); padding: 18px 20px; }
+dialog.lint-dialog::backdrop { background: #0008; }
+dialog.lint-dialog h3 { margin: 0 0 10px; }
+dialog.lint-dialog .row { justify-content: flex-end; margin-top: 12px; }

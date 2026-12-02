@@ -33,9 +33,37 @@ async function api(method, path, body) {
   const res = await fetch(`/api/${path}`, opts);
   if (res.status === 401) { location.reload(); throw new Error("Signed out"); }
   const data = res.headers.get("content-type")?.includes("json") ? await res.json() : { error: await res.text() };
-  if (!res.ok || data.ok === false) throw new Error(data.error || data.log || `HTTP ${res.status}`);
+  if (!res.ok || data.ok === false) {
+    const err = new Error(data.error || data.log || `HTTP ${res.status}`);
+    err.data = data;
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
+
+// Edits that widen what an agent can reach (ui/netpolicy.py lint): shown, and
+// the risky ones need a second yes. Resolves true to go ahead.
+function confirmWarnings(warnings, what = "This change") {
+  return new Promise((resolve) => {
+    const dlg = el("dialog", { className: "lint-dialog" });
+    const yes = el("button", { className: "btn danger", type: "button", textContent: "Save anyway" });
+    const no = el("button", { className: "btn ghost", type: "button", textContent: "Go back" });
+    dlg.append(el("h3", { textContent: `${what} widens what the agent can reach` }),
+      ...warnings.map((x) => el("p", { className: `lint ${x.level}` }, el("strong", { className: "mono", textContent: x.entry }),
+        document.createTextNode(` — ${x.why}`))),
+      el("p", { className: "hint", textContent: "Prompt injection (a web page, an email, an issue) can make an agent use whatever it can reach. Allow the narrowest thing that does the job." }),
+      el("div", { className: "row" }, yes, no));
+    const done = (v) => { dlg.close(); dlg.remove(); resolve(v); };
+    yes.addEventListener("click", () => done(true));
+    no.addEventListener("click", () => done(false));
+    dlg.addEventListener("cancel", (ev) => { ev.preventDefault(); done(false); });
+    document.body.append(dlg);
+    dlg.showModal();
+    no.focus();
+  });
+}
+const warnText = (ws) => (ws || []).filter((x) => x.level === "warn").map((x) => `Note: ${x.entry}: ${x.why}.`).join(" ");
 
 const current = () => state.workspaces.find((w) => w.name === state.selected) || null;
 const wsPath = (name, rest = "") => `workspaces/${encodeURIComponent(name)}${rest}`;
@@ -1610,7 +1638,17 @@ async function saveAccess(restart) {
   };
   out.textContent = "Saving…";
   try {
-    const res = await api("PUT", wsPath(w.name, "/policy"), body);
+    let res;
+    try {
+      res = await api("PUT", wsPath(w.name, "/policy"), body);
+    } catch (e) {
+      if (!e.data?.needsConfirm) throw e;
+      if (!await confirmWarnings(e.data.warnings, "Saving this")) {
+        out.textContent = "Not saved.";
+        return;
+      }
+      res = await api("PUT", wsPath(w.name, "/policy"), { ...body, confirm: true });
+    }
     if (restart) {
       out.textContent = `Saved.${res.notes?.length ? ` ${res.notes.join(" ")}` : ""} Restarting ${agentName(w)}…`;
       await api("POST", wsPath(w.name, "/claude/restart"));
@@ -1621,7 +1659,7 @@ async function saveAccess(restart) {
       out.textContent = (res.pending
         ? `Saved. SSH key changes are live; restart ${agentName(w)} for the rest.`
         : w.claude === "stopped" ? `Saved. Applies when ${agentName(w)} starts.` : "Saved and applied.")
-        + (res.notes?.length ? ` ${res.notes.join(" ")}` : "");
+        + (res.notes?.length ? ` ${res.notes.join(" ")}` : "") + (warnText(res.warnings) ? ` ${warnText(res.warnings)}` : "");
     }
   } catch (e) {
     out.textContent = e.message;
