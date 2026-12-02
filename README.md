@@ -80,6 +80,10 @@ flowchart LR
 | `ui/server.py`, `ui/static/` | Web UI (stdlib Python; vanilla JS; xterm.js 5.5.0 vendored, MIT) |
 | `ui/proxyd.py` | Proxy service: HTTP API bridge, port filters, container proxies / forwarders, microVM proxies and their vsock listener |
 | `ui/common.py` | Paths, workspace / policy files and network helpers both services use |
+| `ui/netpolicy.py` | Network rules: method/path rules and presets, as nono evaluates them; nono's settings for them; the warnings on edits that widen access; reading nono's logs |
+| `nono.lock`, `bin/install-nono` | The nono release this host runs (pinned, checksum-checked); `install-host` installs it, `update-host` upgrades to it |
+| `bin/github-app-token` | GitHub App installation tokens for nono's proxy (from the App's key, outside the sandbox) |
+| `$XDG_RUNTIME_DIR/agent-sandboxes/approvals/<name>.sock` ✱, `ui/approvals.log` ✱ | Live approvals: nono's webhook, served by the proxy service; every request asked about and its answer |
 | `bin/sandbox-ui` | UI launcher (systemd `ExecStart`) |
 | `bin/sandbox-ui-cert` | Private, name-constrained CA + server cert in `ui/tls/` |
 | `bin/claude-in <name>` | The workspace's agent (Claude Code or Hermes) inside nono, or in its VM (prepares agent + profile); `--gateway` starts Hermes' gateway service; nono's log goes to `monitoring/data/nono-logs/<name>.log`, outside the sandbox |
@@ -129,7 +133,8 @@ flowchart LR
 
 ## Setup
 
-Requires Linux with Landlock, Docker + compose, nono, tmux, python3 (3.11+), openssl and
+Requires Linux with Landlock, Docker + compose, nono (the release in `nono.lock`, 0.82 for
+network rules and approvals: `bin/install-nono`), tmux, python3 (3.11+), openssl and
 Claude Code; `smbclient` and `zstd` for backups. Paths assume a clone at `~/agent-sandboxes` and the unit's user `metahertz`
 (uid 1000); edit the unit and `nono/claude-browser.jsonc` hook path otherwise.
 
@@ -273,6 +278,53 @@ recreates a running container.
   have no outbound network (a UI restart doesn't affect them). Loopback, `0.0.0.0` and link-local addresses are refused,
   including names that resolve to them. Only programs that use `HTTPS_PROXY` (or, for
   SSH, `ssh-proxy-connect`) get out; raw TCP clients such as `psql` stay blocked.
+- **Path rules in the allowlist:** a line `https://github.com/my-org/**` or
+  `GET api.example.com/v1/**` allows only those requests to that host (nono's
+  endpoint-scoped `allow_domain` entries: it inspects TLS for that host only; the sandbox,
+  container and VM trust its CA). `*` is one path segment, `**` any number. A host can't be
+  both allowed outright and with paths. It narrows hosts the network mode doesn't already
+  allow. Needs nono 0.82.
+- **Warnings on saving** (`ui/netpolicy.py`, `lint`): an edit that widens what the agent can
+  reach gets a dialog listing why, and needs *Save anyway*:
+  - wildcards over shared hosting (`*.amazonaws.com`, `*.github.io`, `*.workers.dev`, …) or
+    a whole top-level domain;
+  - paste, file-drop and request-capture sites (`webhook.site`, `transfer.sh`, …);
+  - LAN and private addresses (nono allows RFC 1918) and `.local` names;
+  - port 22, mail ports, *Unfiltered internet*.
+
+  IP addresses, database ports, wide port ranges, an *Unfiltered* container and removed
+  blocks are noted after saving. Widening saves are logged in the UI's journal.
+- **Recently blocked** (under the allowlist): the last 3 days of what was refused, by
+  host and port: nono's denials from the agent's log and its container's or VM's proxy,
+  and the port filter's (kept by the proxy service). *Allow* adds the host (or
+  `host:port`) and saves, with the warnings above; *Ignore* hides a row in this browser.
+  A host allowed since then drops out.
+- **Ask me instead of blocking** (nono 0.82): nono asks instead of refusing, for a host off
+  the allowlist and for a call a token's *Ask me* rule covers.
+  - **How:** the profile points nono's approval webhook at a Unix socket the proxy service
+    serves (`$XDG_RUNTIME_DIR/agent-sandboxes/approvals/<name>.sock`, outside anything a
+    sandbox can write; nono won't start otherwise). The request waits there, up to 90
+    seconds, so a UI restart doesn't lose it; a proxy service restart drops it and nono
+    refuses.
+  - **Where you answer:** a pill on every page (and a ⏳ count on the workspace) opens the
+    list: *Allow once*, *Always* (a host goes on the allowlist, all its ports, with the
+    warnings above; a token call is allowed for the rest of that agent session), or
+    *Refuse*. A browser notification comes when the tab is in the background.
+  - **Already allowed:** a host on the allowlist since the agent started is let through
+    without asking.
+  - **Logs:** every request and answer goes to `ui/approvals.log`.
+  - **Not with the port filter:** nono doesn't ask about connections it hands to an
+    upstream proxy. A workspace with `host:port` entries or Discord/Slack tokens gets no
+    host approvals; tokens' *Ask me* rules still ask. Not with *Unfiltered internet*.
+- **Starting checks:** every start (the UI, ssh, `bin/claude-in`) first checks the
+  agent's way out:
+  - the proxy service answers and runs the code on disk;
+  - the workspace's port filter, approval socket and own nono proxy are up when its profile
+    needs them;
+  - nono is new enough for the profile.
+
+  Otherwise the start is refused, with what to do, instead of an agent whose requests
+  fail in ways that are hard to read.
 - **Listen ports** (*Access* tab): ports Claude's own servers (a dev server, a test
   instance of this app) may listen on, as nono's `listen_port`, and connect to on
   localhost (`open_port`). Single ports or ranges, 1024–65535, at most 100. nono can't
@@ -400,6 +452,42 @@ runs in a VM of its own, as `dev` with passwordless sudo and Docker, in `/projec
   sees a placeholder. nono swaps it in that one place only. It doesn't swap a request
   body, a file, or an address opened in a browser, so a value that has to appear there
   can't be hidden from the agent this way.
+- **OAuth2 client credentials** (*Sent as* on a custom token): a token URL, client ID and
+  scope, with the client secret as the stored value. nono's proxy exchanges it for access
+  tokens and renews them itself; the agent sees a placeholder and the tokens never last
+  long. Needs nono 0.82.
+- **GitHub Apps** (*GitHub App (short-lived installation tokens)*): instead of a personal
+  token, an App's ID, its installation's ID and its private key (`.pem`), optionally
+  narrowed to some repositories and permissions (`contents:read, issues:write`).
+  - nono's proxy runs `bin/github-app-token` outside the sandbox: an RS256 JWT signed with
+    the key (by openssl), exchanged for an installation token that lasts an hour (cached
+    for 50 minutes).
+  - The key never enters a sandbox. `$GITHUB_TOKEN` is a `ghs_…`-shaped placeholder
+    (nono's `phantom_format`), so `gh` accepts it.
+  - GitHub's rule presets apply (below).
+- **Rules: which calls a token may make** (*Edit* on a token, *Rules*; not plain values,
+  Google grants, or App Store Connect keys, which have their *Access* preset):
+  - **Off**, **Audit** (nothing is blocked; you see what would be), or **Enforce**.
+  - **A preset:**
+    - GitHub: read-only, issues and pull requests, or everything except administration;
+    - GitLab: read-only;
+    - OpenAI and OpenRouter: inference only.
+  - **Its own lines:** *Allow*, *Ask me* and *Deny*, each `METHOD /path` (`*` for any
+    method; in paths `*` is one segment, `**` any number), added to the preset's. nono's
+    order: deny, then ask, then allow; anything else is refused with 403.
+  - **Ask me** needs the workspace's *Ask me instead of blocking*; without it, those calls
+    are refused.
+  - **Recent requests:** the form lists the token's requests from the last 7 days (from
+    nono's log, every workspace it's ticked in), grouped by method and path. Each shows
+    what the rules being typed would do with it, with *+ allow* and *+ deny*. So you can
+    audit before you enforce.
+  - **Who enforces them:**
+    - nono, on its route: allow-only rules as `endpoint_rules`; with Deny or Ask me rules,
+      `endpoint_policy`, which needs nono 0.82.
+    - For Discord and Slack, the proxy service checks each request, and the request that
+      opens a WebSocket, but not the messages sent over it.
+  - **What the agent is told:** its notes say a token has rules, and that a 403 from them
+    isn't worth working around.
 - **Plain values** (*Plain value, visible to the agent*) are for those, when they aren't
   secret: a client ID, an account or project ID. It's set as a real environment variable:
   through nono's `set_vars`, and in the filtered container's and the microVM's env files.
