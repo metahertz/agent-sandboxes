@@ -747,6 +747,26 @@
               <p class="hint">The workspace gets a placeholder and a base URL; nono's proxy adds a fresh access token from the account (the refresh token never leaves this host) and refuses every request the access above doesn't cover. Connect accounts in the Google accounts card below.</p>
             </div>
             <label id="tok-secret"><span id="tok-secret-label">Token</span> <input name="secret" type="password" required autocomplete="off"></label>
+            <div id="tok-rules" class="tok-rules" hidden>
+              <h3>Rules <span class="muted">(which calls this token may make)</span></h3>
+              <div class="radios inline" id="tok-rules-mode">
+                <label><input type="radio" name="rules_mode" value="off" checked> <span><strong>Off</strong> — any call to its service</span></label>
+                <label><input type="radio" name="rules_mode" value="audit"> <span><strong>Audit</strong> — nothing is blocked; see below what the rules would block</span></label>
+                <label><input type="radio" name="rules_mode" value="enforce"> <span><strong>Enforce</strong> — calls the rules don't allow get 403</span></label>
+              </div>
+              <p class="hint" id="tok-rules-nono" hidden></p>
+              <div id="tok-rules-body" hidden>
+                <label>Preset <select name="rules_preset" id="tok-rules-preset"></select></label>
+                <p class="hint" id="tok-rules-preset-detail" hidden></p>
+                <div class="three">
+                  <label>Allow <textarea name="rules_allow" rows="4" spellcheck="false" placeholder="GET /repos/**&#10;POST /repos/*/*/issues"></textarea></label>
+                  <label>Ask me <textarea name="rules_ask" rows="4" spellcheck="false" placeholder="POST /repos/*/*/pulls"></textarea></label>
+                  <label>Deny <textarea name="rules_deny" rows="4" spellcheck="false" placeholder="DELETE /**"></textarea></label>
+                </div>
+                <p class="hint">One rule per line: a method (or <code>*</code>, or none for any) and a path on the service's host. <code>*</code> is one path segment, <code>**</code> any number. Deny wins, then Ask me, then Allow, added to the preset's; anything else is refused. <em>Ask me</em> needs <em>Ask me instead of blocking</em> in the workspace's Access tab; without it, those calls are refused. <span id="tok-rules-subst" hidden>For this token the proxy service checks each request, and the request that opens a WebSocket, not the messages sent over it.</span> Workspaces get changes as they do the token's: their proxies at once, the agent when it next starts.</p>
+                <div id="tok-traffic"></div>
+              </div>
+            </div>
             <p class="hint" id="tok-edit-hint" hidden>The stored value is never shown. Leave it blank to keep it, or enter a new one to replace it. Workspaces that have this token get the change in their proxies at once, and in Claude when it next starts.</p>
             <div class="row"><button class="btn primary" type="submit" data-submit>Add</button>
               <button class="btn ghost" type="button" data-cancel>Cancel</button></div>

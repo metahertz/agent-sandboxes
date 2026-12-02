@@ -30,6 +30,7 @@ Stdlib only. Restarting it drops the connections open through it.
 """
 
 import asyncio
+import collections
 import ipaddress
 import json
 import os
@@ -50,7 +51,8 @@ from common import (CONTAINER_PROXY_PORT, HTTP_BRIDGE, MAX_HEAD, NAME_RE, NONO_L
                     container_password_path, container_profile_path, die_with_parent, egress_port, is_dormant,
                     is_microvm, load_policy, load_ws, parse_net_entry, proxyd_source_version, token_meta, unsafe_ip,
                     vm_browser, vm_cid, vm_proxy_port, wants_ws_proxy)
-from common import CONTAINER_PROXY_SECRETS, substitutions  # noqa: E402
+from common import CONTAINER_PROXY_SECRETS, substitution_tokens, substitutions  # noqa: E402
+import netpolicy  # noqa: E402
 import gbroker  # noqa: E402
 import builds  # noqa: E402
 
@@ -67,6 +69,8 @@ bridge_server: asyncio.Server | None = None
 problems: dict[tuple[str, str], str] = {}      # (workspace, part) -> current error
 logged: set[tuple[str, str]] = set()
 denied: dict[str, int] = {}                     # port-filter denials per workspace since start
+# Requests with the tokens swapped here, per token: the token's audit view (ui/server.py)
+token_requests: dict[str, collections.deque] = {}
 sync_lock = asyncio.Lock()
 
 
@@ -100,7 +104,8 @@ def host_matches(pattern: str, host: str) -> bool:
 def egress_allowed(name: str, host: str, port: int) -> bool:
     """Entries naming this exact host decide, else wildcard ones; one without
     a port allows any (nono already allowed the host itself)."""
-    entries = [parse_net_entry(x, "", True) for x in load_policy(name)["network"]["allow"]]
+    entries = [parse_net_entry(x, "", True) for x in load_policy(name)["network"]["allow"]
+               if not netpolicy.is_url_entry(x)]       # path rules: nono's own (allow_domain endpoints)
     hits = [e for e in entries if e[0] == host] or [e for e in entries if host_matches(e[0], host)]
     return not hits or any(not lo or lo <= port <= hi for _, lo, hi in hits)
 
@@ -260,6 +265,37 @@ async def relay_client_frames(reader, up_w, subs: dict[bytes, bytes]) -> int:
             return swapped
 
 
+def check_token_rules(w, name: str, host: str, request_line: str, head: bytes) -> bool:
+    """A swapped token's method/path rules (ui/netpolicy.py), for the request
+    whose head carries its placeholder: False (and a 403 sent) if they refuse
+    it. A WebSocket's frames aren't checked, only the request that opens it."""
+    parts = request_line.split(" ")
+    if len(parts) < 2:
+        return True
+    method, target = parts[0], parts[1]
+    path = urllib.parse.urlsplit(target).path if "://" in target else target.split("?", 1)[0]
+    ok = True
+    for tid, meta, ph in substitution_tokens(name):
+        if ph not in head:
+            continue
+        rules = meta.get("rules")
+        decision, rule = netpolicy.decide(rules, method, path, netpolicy.RULE_PRESETS.get(meta["service"])) \
+            if rules and rules["mode"] != "off" else ("allow", "")
+        enforce = bool(rules and rules["mode"] == "enforce")
+        refused = enforce and decision != "allow"
+        token_requests.setdefault(tid, collections.deque(maxlen=2000)).append(
+            {"ts": time.time(), "ws": name, "host": host, "method": method, "path": path,
+             "decision": "deny" if refused else "allow", "rule": rule})
+        if refused:
+            print(f"token-rules workspace={name} token={tid} decision=deny method={method} path={path} "
+                  f"rule={rule!r}", flush=True)
+            ok = False
+    if not ok:
+        send_json_error(w, 403, "Forbidden", f"agent-sandboxes: {method} {path} isn't allowed with this token "
+                                             "(its rules, under Keys & tokens)")
+    return ok
+
+
 async def substitute_tunnel(reader, w, name: str, host: str, subs: dict[bytes, bytes]):
     up_w = None
     try:
@@ -287,6 +323,8 @@ async def substitute_tunnel(reader, w, name: str, host: str, subs: dict[bytes, b
             out.append(x)
         if not upgrade:
             out.append("Connection: close")
+        if not check_token_rules(w, name, host, lines[0], head):
+            return
         new_head, n = swap(("\r\n".join(out) + "\r\n\r\n").encode("latin-1"), subs)
         up_r, up_w = await egress_connect(host, 443, tls=True)
         up_w.write(new_head)
@@ -849,6 +887,8 @@ async def handle_control(reader, w):
             res = {"ok": True, "errors": await sync(restart), "version": VERSION}
         elif req.get("op") == "status":
             res = status()
+        elif req.get("op") == "traffic":
+            res = {"requests": list(token_requests.get(str(req.get("token", "")), ()))}
         else:
             res = {"error": "unknown op"}
         w.write(json.dumps(res).encode() + b"\n")

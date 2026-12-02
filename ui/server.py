@@ -61,7 +61,7 @@ from common import (CONTAINER_PROXY_PORT, CONTAINER_PROXY_SECRETS, DEFAULT_POLIC
                     container_password_path, container_profile_path, die_with_parent, egress_port, is_archived,
                     is_dormant, hermes_off, features, FEATURES_ENV,
                     is_microvm, load_policy, load_ws, parse_net_entry, policy_path, proxyd_source_version, read_env,
-                    set_archived, substituted, token_meta, token_placeholder, vm_browser, vm_cid, ws_agent)
+                    set_archived, substituted, token_meta, token_placeholder, vm_browser, vm_cid, ws_agent, NONO_LOGS)
 import auth  # noqa: E402
 import gbroker  # noqa: E402
 import builds  # noqa: E402
@@ -1139,28 +1139,14 @@ INJECT_MODES = {"header": "a header", "query_param": "a query parameter", "url_p
 ASC_CACHE_TTL = 15 * 60                       # asc-token's JWTs last 19 minutes
 ASC_KEY_ID_RE = re.compile(r"^[A-Z0-9]{8,12}$")
 ASC_ISSUER_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-# App Store Connect presets: endpoint_rules (default-deny) for nono's proxy
+# App Store Connect presets: rules (default-deny) for nono's proxy, in ui/netpolicy.py
 ASC_PRESETS = {
-    "full": {"label": "Full API (whatever the key's role allows)", "rules": None},
-    "testflight": {"label": "TestFlight: builds, uploads, beta groups and testers", "rules": [
-        *(("GET", p) for p in (
-            "/v1/apps", "/v1/apps/*", "/v1/apps/*/builds", "/v1/apps/*/buildUploads", "/v1/apps/*/betaGroups",
-            "/v1/apps/*/preReleaseVersions", "/v1/builds", "/v1/builds/*", "/v1/builds/*/betaGroups",
-            "/v1/builds/*/buildBetaDetail", "/v1/builds/*/betaBuildLocalizations", "/v1/buildUploads/*",
-            "/v1/buildUploads/*/buildUploadFiles", "/v1/buildUploadFiles/*", "/v1/betaGroups", "/v1/betaGroups/*",
-            "/v1/betaGroups/*/builds", "/v1/betaGroups/*/betaTesters", "/v1/betaTesters", "/v1/betaTesters/*",
-            "/v1/buildBetaDetails/*", "/v1/betaBuildLocalizations", "/v1/betaBuildLocalizations/*",
-            "/v1/preReleaseVersions", "/v1/preReleaseVersions/*")),
-        *(("POST", p) for p in (
-            "/v1/buildUploads", "/v1/buildUploadFiles", "/v1/betaGroups", "/v1/betaTesters",
-            "/v1/betaGroups/*/relationships/builds", "/v1/betaGroups/*/relationships/betaTesters",
-            "/v1/builds/*/relationships/betaGroups", "/v1/betaBuildLocalizations",
-            "/v1/betaAppReviewSubmissions", "/v1/buildBetaNotifications")),
-        *(("PATCH", p) for p in (
-            "/v1/buildUploads/*", "/v1/buildUploadFiles/*", "/v1/builds/*", "/v1/buildBetaDetails/*",
-            "/v1/betaBuildLocalizations/*", "/v1/betaGroups/*")),
-        ("DELETE", "/v1/betaGroups/*/relationships/betaTesters")]},
+    "full": {"label": "Full API (whatever the key's role allows)"},
+    "testflight": {"label": netpolicy.RULE_PRESETS["appstoreconnect"]["testflight"]["label"]},
 }
+# Tokens that may carry method/path rules: nono enforces them on its routes,
+# the proxy service on the tokens it swaps itself (Discord, Slack)
+NO_RULES = ("plain", "google")
 
 
 def check_asc_key(pem: str) -> str:
@@ -1246,9 +1232,23 @@ def format_net_entry(host: str, lo: int, hi: int) -> str:
 
 
 def clean_net_list(v, what: str, ports_ok: bool) -> list[str]:
-    out = [format_net_entry(*parse_net_entry(x, what, ports_ok))
-           for x in clean_list(v, re.compile(r"^\S+$"), what)]
-    return list(dict.fromkeys(out))
+    """Hosts, host:port, and (allowlist only, ports_ok) https://host/path rules."""
+    out = []
+    for x in clean_list(v, re.compile(r"^\S+(\s+\S+)?$"), what):
+        if ports_ok and netpolicy.is_url_entry(x):
+            out.append(netpolicy.format_url_entry(*netpolicy.parse_url_entry(x, DOMAIN_RE)))
+        elif " " in x:
+            raise ValueError(f"{what}: one entry per line ({x!r})")
+        else:
+            out.append(format_net_entry(*parse_net_entry(x, what, ports_ok)))
+    out = list(dict.fromkeys(out))
+    if ports_ok:
+        plain = [parse_net_entry(x, what, True)[0] for x in out if not netpolicy.is_url_entry(x)]
+        for host in netpolicy.url_entries(out, DOMAIN_RE):
+            if any(h == host or h.startswith("*.") and host.endswith(h[1:]) for h in plain):
+                raise ValueError(f"{what}: {host} is allowed outright and with paths; keep one "
+                                 "(paths restrict it to those requests)")
+    return out
 
 
 def reserved_ports() -> list[tuple[int, int, str]]:
@@ -1433,6 +1433,11 @@ async def pool_listing() -> dict:
             "services": {k: {"label": v["label"], "env_var": v["env_var"], "upstream": v["upstream"]}
                          for k, v in TOKEN_SERVICES.items()},
             "ascPresets": {k: v["label"] for k, v in ASC_PRESETS.items()},
+            "rulePresets": {svc: {k: {kk: v.get(kk, []) if kk != "label" else v["label"]
+                                      for kk in ("label", "allow", "ask", "deny")} for k, v in ps.items()}
+                            for svc, ps in netpolicy.RULE_PRESETS.items()},
+            "noRules": list(NO_RULES),
+            "nono": await asyncio.to_thread(netpolicy.nono_caps),
             "netModes": NET_MODES}
 
 
@@ -1542,7 +1547,7 @@ def add_token(body: dict) -> dict:
 
 # What a token's listing may show of its settings (never the value)
 TOKEN_SETTINGS = ("inject_mode", "inject_header", "credential_format", "query_param_name", "path_pattern",
-                  "key_id", "issuer_id", "preset", "account", "gmail_label")
+                  "key_id", "issuer_id", "preset", "account", "gmail_label", "rules")
 
 
 async def edit_token(tid: str, body: dict) -> dict:
@@ -1553,6 +1558,10 @@ async def edit_token(tid: str, body: dict) -> dict:
     old_secret = (TOKEN_POOL / tid).read_text()
     new = str(body.get("secret", "")).strip()
     meta, secret = token_from_body(tid, body, new or old_secret.strip())
+    old = json.loads(old_meta)
+    if "rules" not in body and old.get("rules") and old.get("service") == meta["service"] \
+            and meta["service"] != "appstoreconnect":
+        meta["rules"] = old["rules"]
     private_write(TOKEN_POOL / tid, secret)
     private_write(TOKEN_POOL / f"{tid}.json", json.dumps(meta, indent=2) + "\n")
     users = [ws for ws in all_ws() if tid in load_policy(ws["WS_NAME"])["tokens"]]
@@ -1573,6 +1582,61 @@ async def edit_token(tid: str, body: dict) -> dict:
         if rc == 0 and "0" in out.split():
             restart.append(name)
     return {"id": tid, **meta, "restart": restart, "notes": notes}
+
+
+TRAFFIC_DAYS = 7
+L7_EVENTS = ("l7 proxy response", "l7 endpoint policy decision")
+
+
+async def token_traffic(tid: str, rules: dict | None) -> dict:
+    """A token's recent requests, by method and path shape, and what these
+    rules would do with each: nono's log (its routes' requests, from every
+    workspace the token is ticked in) or, for the tokens the proxy service
+    swaps itself, its own record. The audit view of Keys & tokens."""
+    meta = token_meta(tid)
+    service = meta["service"]
+    presets = netpolicy.RULE_PRESETS.get(service)
+    since = time.time() - TRAFFIC_DAYS * 86400
+    reqs: list[dict] = []
+    if substituted(meta):
+        res = await proxyd({"op": "traffic", "token": tid}, timeout=5)
+        reqs = [{"ts": r["ts"], "method": r["method"], "path": r["path"], "decision": r["decision"],
+                 "ws": r["ws"]} for r in res.get("requests", []) if r.get("ts", 0) >= since]
+    else:
+        host = (urllib.parse.urlsplit(meta["upstream"]).hostname or "").lower()
+        route = "pool_" + tid.replace("-", "_")
+        users = [ws["WS_NAME"] for ws in all_ws() if tid in load_policy(ws["WS_NAME"])["tokens"]]
+        files = [f for n in users for f in (NONO_LOGS / f"{n}.log", NONO_LOGS / f"{n}.container.log")]
+        for r in await asyncio.to_thread(netpolicy.tail_records, files, 1 << 20, since):
+            if r.get("event") not in L7_EVENTS or not r.get("method") or not r.get("path"):
+                continue
+            if r.get("route_id") not in (None, route) or str(r.get("target", "")).lower() != host:
+                continue
+            if r["event"] == "l7 endpoint policy decision" and r["decision"] != "deny":
+                continue        # its response comes as "l7 proxy response"
+            reqs.append({"ts": r["ts"], "method": r["method"].upper(), "path": r["path"],
+                         "decision": r["decision"], "ws": r["log"].split(".")[0]})
+    groups: dict[tuple[str, str], dict] = {}
+    for r in reqs:
+        key = (r["method"], netpolicy.path_shape(r["path"]))
+        g = groups.setdefault(key, {"method": key[0], "shape": key[1], "count": 0, "denied": 0, "last": 0,
+                                    "path": r["path"], "workspaces": []})
+        g["count"] += 1
+        g["denied"] += r["decision"] == "deny"
+        if r["ts"] >= g["last"]:
+            g["last"], g["path"] = r["ts"], r["path"]
+        if r["ws"] not in g["workspaces"]:
+            g["workspaces"].append(r["ws"])
+    out = sorted(groups.values(), key=lambda g: -g["last"])[:300]
+    summary = {"requests": len(reqs), "deny": 0, "ask": 0}
+    for g in out:
+        if rules and rules["mode"] != "off":
+            g["would"], g["rule"] = netpolicy.decide(rules, g["method"], g["path"], presets)
+        else:
+            g["would"], g["rule"] = "allow", ""
+        if g["would"] != "allow":
+            summary[g["would"]] += g["count"]
+    return {"groups": out, "summary": summary, "days": TRAFFIC_DAYS, "swapped": substituted(meta)}
 
 
 def token_from_body(tid: str, body: dict, secret: str) -> tuple[dict, str]:
@@ -1598,8 +1662,9 @@ def token_from_body(tid: str, body: dict, secret: str) -> tuple[dict, str]:
         meta = {"service": service, **TOKEN_SERVICES[service], "key_id": key_id, "issuer_id": issuer,
                 "preset": preset}
         meta["label"] = f"App Store Connect, {ASC_PRESETS[preset]['label'].split(':')[0]} (key {key_id})"
-        if rules := ASC_PRESETS[preset]["rules"]:
-            meta["endpoint_rules"] = [{"method": m, "path": p} for m, p in rules]
+        rules = body.get("rules") or ({"mode": "enforce", "preset": preset} if preset != "full" else None)
+        if rules := netpolicy.clean_rules(rules, netpolicy.RULE_PRESETS["appstoreconnect"]):
+            meta["rules"] = rules
         return meta, secret
     if not secret or len(secret) > 8192 or any(c in secret for c in "\r\n\0"):
         raise ValueError("Paste the token (single line)")
@@ -1634,6 +1699,12 @@ def token_from_body(tid: str, body: dict, secret: str) -> tuple[dict, str]:
                 "env_var": env, **custom_injection(c, secret)}
     else:
         raise ValueError("Unknown service")
+    if rules := netpolicy.clean_rules(body.get("rules"), netpolicy.RULE_PRESETS.get(service)):
+        if service not in SUBST_SERVICES and netpolicy.needs_policy(rules, netpolicy.RULE_PRESETS.get(service)) \
+                and not (caps := netpolicy.nono_caps())["rules"]:
+            raise ValueError(f"Enforcing Deny and Ask me rules needs nono {caps['need']} or later (this host has "
+                             f"{caps['version'] or 'none'}): run bin/update-host, or use Audit until then")
+        meta["rules"] = rules
     return meta, secret
 
 
@@ -1975,6 +2046,11 @@ def write_hermes_files(ws: dict[str, str], pol: dict):
     (managed / "config.yaml").chmod(0o644)
 
 
+def approvals_on(ws: dict[str, str], pol: dict) -> bool:
+    """Whether nono asks the UI (live approvals) for this workspace: commit 5."""
+    return False
+
+
 def render_profile(ws: dict[str, str], pol: dict) -> dict:
     name = ws["WS_NAME"]
     st = STATE_ROOT / name
@@ -1983,7 +2059,8 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
     net: dict = {"open_port": [int(ws["WS_PORT"])] + ([OTLP_PORT] if telemetry else [])}
     mode = pol["network"]["mode"]
     net["network_profile"] = None if mode == "open" else mode
-    allow = [parse_net_entry(x, "", True) for x in pol["network"]["allow"]]
+    allow = [parse_net_entry(x, "", True) for x in pol["network"]["allow"] if not netpolicy.is_url_entry(x)]
+    scoped = netpolicy.url_entries(pol["network"]["allow"], DOMAIN_RE)
     if is_microvm(ws) and mode != "open":
         allow += [(h, 0, 0) for h in VM_EXTRA_HOSTS[ws_agent(ws)]]
     if mode != "open":
@@ -1997,6 +2074,11 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
             # nono's proxy matches hosts only; it hands what it allowed to our
             # port filter, which enforces the host:port entries
             net["upstream_proxy"] = f"127.0.0.1:{egress_port(ws)}"
+    if scoped:
+        # nono inspects TLS for these hosts and lets through matching requests only
+        net["allow_domain"] = net.get("allow_domain", []) + [
+            {"domain": h, "endpoints": [dict(zip(("method", "path"), r.split(" ", 1))) for r in rules]}
+            for h, rules in scoped.items()]
     if pol["network"]["deny"]:
         net["deny_domain"] = pol["network"]["deny"]
     if ports := listen_ports(pol):
@@ -2021,6 +2103,11 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
             "inject_header": meta["inject_header"], "credential_format": meta["credential_format"],
             "env_var": meta["env_var"]}
         creds[route].update({k: meta[k] for k in ROUTE_EXTRAS if meta.get(k)})
+        if (rules := meta.get("rules")) and rules["mode"] == "enforce":
+            creds[route].pop("endpoint_rules", None)
+            key, val = netpolicy.route_rules(rules, netpolicy.RULE_PRESETS.get(meta["service"]),
+                                             ask_ok=approvals_on(ws, pol))
+            creds[route][key] = val
         if not meta["inject_header"]:
             del creds[route]["inject_header"]
         if meta["service"] == "google":
@@ -2046,7 +2133,8 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
     if subst_hosts:
         # Their hosts through the port filter, which swaps the placeholders
         if mode != "open":
-            net["allow_domain"] = list(dict.fromkeys(net.get("allow_domain", []) + subst_hosts))
+            have = net.get("allow_domain", [])
+            net["allow_domain"] = have + [h for h in dict.fromkeys(subst_hosts) if h not in have]
         net["upstream_proxy"] = f"127.0.0.1:{egress_port(ws)}"
     env = {**plain, "SSH_AUTH_SOCK": str(agent_sock(name)),
            "GIT_SSH_COMMAND": f"ssh -F {st / 'ssh_config'}"}
@@ -2194,7 +2282,7 @@ def token_lines(pol: dict) -> str:
             continue
         if meta["service"] == "appstoreconnect":
             scope = ("Only these calls are let through: TestFlight builds, build uploads, beta groups, testers "
-                     "and beta localizations; anything else gets 403." if meta.get("endpoint_rules")
+                     "and beta localizations; anything else gets 403." if meta.get("endpoint_rules") or enforced(meta)
                      else "Whatever the key's role allows.")
             out.append(f"- App Store Connect API ({tid}): call `{meta['upstream']}` (or `${var}`) plus the path, "
                        f"with the header `Authorization: Bearer ${env}`. `${env}` is a placeholder: the proxy "
@@ -2212,15 +2300,30 @@ def token_lines(pol: dict) -> str:
         if substituted(meta):
             out.append(f"- `${env}` ({tid}) for {meta['upstream']}: use it as the token, at the service's real "
                        "URL (and in its WebSocket messages); the proxy swaps the placeholder for the real token "
-                       f"on {', '.join(meta['substitute_hosts'])}.")
+                       f"on {', '.join(meta['substitute_hosts'])}.{rules_note(meta)}")
             continue
         if meta["upstream"].startswith("http://"):
             how = (f"call **`${var}`** plus the path, never `{meta['upstream']}` itself "
                    "(plain HTTP: the real value is only added on that route)")
         else:
             how = f"call `{meta['upstream']}` or `${var}`, plus the path"
-        out.append(f"- `${env}` ({tid}) for {meta['upstream']}: {how}, {placement(meta)}.")
+        out.append(f"- `${env}` ({tid}) for {meta['upstream']}: {how}, {placement(meta)}.{rules_note(meta)}")
     return "\n".join(out) or "- No API tokens are assigned to this workspace."
+
+
+def enforced(meta: dict) -> bool:
+    return (meta.get("rules") or {}).get("mode") == "enforce"
+
+
+def rules_note(meta: dict) -> str:
+    """What the agent should know about a token's method/path rules."""
+    if not enforced(meta):
+        return ""
+    r = meta["rules"]
+    preset = netpolicy.RULE_PRESETS.get(meta["service"], {}).get(r.get("preset") or "")
+    what = f" ({preset['label']})" if preset else ""
+    return (f" Only some calls are allowed with it{what}; others get 403 from the proxy. A 403 like that "
+            "is the sandbox's rule, not the service's: don't retry it another way, tell the user what you needed.")
 
 
 def placement(meta: dict) -> str:
@@ -2478,6 +2581,15 @@ async def pool_api(req: Request, parts: list[str], w):
                 return await send_json(w, {"ok": True})
             if parts[2:] == [] and m == "PUT" and kind == "token":
                 return await send_json(w, await edit_token(iid, body))
+            if parts[2:] == ["traffic"] and m == "GET" and kind == "token":
+                return await send_json(w, await token_traffic(iid, token_meta(iid).get("rules")))
+            if parts[2:] == ["rules", "test"] and m == "POST" and kind == "token":
+                svc = token_meta(iid)["service"]
+                if svc in NO_RULES:
+                    raise ValueError("This kind of token has no rules")
+                rules = netpolicy.clean_rules(body.get("rules"), netpolicy.RULE_PRESETS.get(svc))
+                return await send_json(w, {**await token_traffic(iid, rules),
+                                           "warnings": netpolicy.lint_rules(rules, netpolicy.RULE_PRESETS.get(svc))})
             if parts[2:] == [] and m == "PUT" and kind == "ssh":
                 return await send_json(w, await edit_ssh_key(iid, body))
             if parts[2:] == ["workspaces"] and m == "PUT":

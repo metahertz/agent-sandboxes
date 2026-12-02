@@ -225,6 +225,19 @@ def substitutions(name: str, pol: dict | None = None) -> list[tuple[str, bytes, 
     return out
 
 
+def substitution_tokens(name: str) -> list[tuple[str, dict, bytes]]:
+    """(token id, its metadata, the workspace's placeholder) for its substituted tokens."""
+    out = []
+    for tid in load_policy(name)["tokens"]:
+        meta = token_meta(tid)
+        if substituted(meta):
+            try:
+                out.append((tid, meta, token_placeholder(name, tid).encode()))
+            except OSError:
+                continue
+    return out
+
+
 def token_meta(tid: str) -> dict | None:
     if not ITEM_RE.match(tid):
         return None

@@ -58,6 +58,63 @@ MAX_RULES = 200
 PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()+,;=:@%*/{}-]*$")
 
 
+# Rule presets per token service: {id: {label, allow, ask, deny}}; a token's own
+# rules are added to its preset's. Paths are the upstream host's full paths.
+_ASC_TF = [
+    *(f"GET {p}" for p in (
+        "/v1/apps", "/v1/apps/*", "/v1/apps/*/builds", "/v1/apps/*/buildUploads", "/v1/apps/*/betaGroups",
+        "/v1/apps/*/preReleaseVersions", "/v1/builds", "/v1/builds/*", "/v1/builds/*/betaGroups",
+        "/v1/builds/*/buildBetaDetail", "/v1/builds/*/betaBuildLocalizations", "/v1/buildUploads/*",
+        "/v1/buildUploads/*/buildUploadFiles", "/v1/buildUploadFiles/*", "/v1/betaGroups", "/v1/betaGroups/*",
+        "/v1/betaGroups/*/builds", "/v1/betaGroups/*/betaTesters", "/v1/betaTesters", "/v1/betaTesters/*",
+        "/v1/buildBetaDetails/*", "/v1/betaBuildLocalizations", "/v1/betaBuildLocalizations/*",
+        "/v1/preReleaseVersions", "/v1/preReleaseVersions/*")),
+    *(f"POST {p}" for p in (
+        "/v1/buildUploads", "/v1/buildUploadFiles", "/v1/betaGroups", "/v1/betaTesters",
+        "/v1/betaGroups/*/relationships/builds", "/v1/betaGroups/*/relationships/betaTesters",
+        "/v1/builds/*/relationships/betaGroups", "/v1/betaBuildLocalizations",
+        "/v1/betaAppReviewSubmissions", "/v1/buildBetaNotifications")),
+    *(f"PATCH {p}" for p in (
+        "/v1/buildUploads/*", "/v1/buildUploadFiles/*", "/v1/builds/*", "/v1/buildBetaDetails/*",
+        "/v1/betaBuildLocalizations/*", "/v1/betaGroups/*")),
+    "DELETE /v1/betaGroups/*/relationships/betaTesters"]
+_READ = ["GET /**", "HEAD /**"]
+_GH_ADMIN = ["DELETE /repos/*/*", "PATCH /repos/*/*", "* /repos/*/*/hooks/**", "* /repos/*/*/collaborators/**",
+             "* /repos/*/*/keys/**", "* /repos/*/*/branches/*/protection/**", "* /repos/*/*/rulesets/**",
+             "* /repos/*/*/actions/secrets/**", "* /repos/*/*/environments/**", "* /repos/*/*/transfer",
+             "* /orgs/*/hooks/**", "* /orgs/*/members/**", "* /orgs/*/memberships/**",
+             "* /orgs/*/actions/secrets/**", "* /user/keys/**", "* /user/gpg_keys/**", "* /admin/**"]
+RULE_PRESETS: dict[str, dict[str, dict]] = {
+    "github": {
+        "readonly": {"label": "Read-only (REST GETs; gh commands that use GraphQL won't work)", "allow": _READ},
+        "issues-prs": {"label": "Read, plus issues, pull requests, reviews and comments", "allow": _READ + [
+            "POST /repos/*/*/issues", "PATCH /repos/*/*/issues/*", "POST /repos/*/*/issues/*/comments",
+            "PATCH /repos/*/*/issues/comments/*", "POST /repos/*/*/issues/*/labels",
+            "POST /repos/*/*/pulls", "PATCH /repos/*/*/pulls/*", "POST /repos/*/*/pulls/*/reviews",
+            "POST /repos/*/*/pulls/*/comments", "POST /repos/*/*/pulls/*/requested_reviewers"]},
+        "no-admin": {"label": "Everything except repository and org administration (webhooks, keys, "
+                              "collaborators, branch protection, secrets, deleting or changing repos)",
+                     "allow": ["* /**"], "deny": _GH_ADMIN},
+    },
+    "gitlab": {
+        "readonly": {"label": "Read-only (GETs)", "allow": _READ},
+    },
+    "openai": {
+        "inference": {"label": "Inference only (chat, responses, embeddings, models)", "allow": [
+            "POST /v1/chat/completions", "POST /v1/completions", "POST /v1/responses", "GET /v1/responses/*",
+            "POST /v1/embeddings", "GET /v1/models", "GET /v1/models/*"]},
+    },
+    "openrouter": {
+        "inference": {"label": "Inference only (chat, completions, models)", "allow": [
+            "POST /api/v1/chat/completions", "POST /api/v1/completions", "POST /api/v1/responses",
+            "GET /api/v1/models", "GET /api/v1/models/**", "GET /api/v1/generation"]},
+    },
+    "appstoreconnect": {
+        "testflight": {"label": "TestFlight: builds, uploads, beta groups and testers", "allow": _ASC_TF},
+    },
+}
+
+
 def parse_rule(line: str) -> tuple[str, str]:
     """'GET /repos/*/issues/**' or '/v1/**' (any method) -> (METHOD or *, path)."""
     parts = line.split()
@@ -136,14 +193,31 @@ def effective(rules: dict | None, presets: dict | None = None) -> dict:
     return out
 
 
-def to_nono(rules: dict, presets: dict | None = None, backend: str | None = None) -> dict:
-    """nono's EndpointPolicyConfig (default deny)."""
+def to_nono(rules: dict, presets: dict | None = None, ask_ok: bool = False) -> dict:
+    """nono's EndpointPolicyConfig (default deny). Without live approvals for
+    the workspace (ask_ok), ask rules deny."""
     eff = effective(rules, presets)
+    if not ask_ok:
+        eff = {"deny": eff["deny"] + eff["ask"], "ask": [], "allow": eff["allow"]}
     pol: dict = {"default": "deny"}
     for kind, key in (("deny", "deny"), ("ask", "approve"), ("allow", "allow")):
         if eff[kind]:
             pol[key] = [dict(zip(("method", "path"), r.split(" ", 1))) for r in eff[kind]]
     return pol
+
+
+def route_rules(rules: dict, presets: dict | None = None, ask_ok: bool = False) -> tuple[str, object]:
+    """What a credential route gets: allow-only rules as endpoint_rules (which
+    every nono we support knows), anything else as endpoint_policy (0.82)."""
+    pol = to_nono(rules, presets, ask_ok)
+    if "deny" in pol or "approve" in pol:
+        return "endpoint_policy", pol
+    return "endpoint_rules", pol.get("allow", [])
+
+
+def needs_policy(rules: dict | None, presets: dict | None = None) -> bool:
+    eff = effective(rules, presets)
+    return bool(rules and rules["mode"] == "enforce" and (eff["deny"] or eff["ask"]))
 
 
 def normalize_path(path: str) -> str:
@@ -370,7 +444,7 @@ def lint_rules(rules: dict | None, presets: dict | None = None) -> list[dict]:
     out = []
     eff = effective(rules, presets)
     for r in eff["allow"]:
-        if r.endswith(" /**") and r.startswith("* "):
+        if r == "* /**" and len(eff["allow"]) > 1:
             out.append(_w("warn", r, "allows every request: the other allow rules make no difference"))
     for a in eff["ask"]:
         m, p = a.split(" ", 1)

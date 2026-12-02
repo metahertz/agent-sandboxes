@@ -1876,7 +1876,14 @@ function editToken(t) {
     f.asc_key_id.value = st.key_id || "";
     f.asc_issuer_id.value = st.issuer_id || "";
     f.asc_preset.value = st.preset || "testflight";
-  } else if (t.service === "google") {
+  }
+  const r = st.rules || {};
+  f.rules_mode.value = r.mode || "off";
+  f.rules_allow.value = (r.allow || []).join("\n");
+  f.rules_ask.value = (r.ask || []).join("\n");
+  f.rules_deny.value = (r.deny || []).join("\n");
+  tokRulesPresets(t.service, r.preset || "");
+  if (t.service === "google") {
     // the account's presets and labels load first
     showGoogleFields(true).then(() => {
       f.g_account.value = st.account || "";
@@ -1915,6 +1922,8 @@ function tokServiceChanged() {
   if (google !== !$("#tok-google").hidden) showGoogleFields(google);
   $("#tok-edit-hint").hidden = !poolEditing.tokens || google;
   $("#tok-secret").hidden = asc || google;
+  if (!poolEditing.tokens) tokRulesPresets(v, "");
+  tokRulesChanged();
   $("#add-tokens").elements.secret.required = !asc && !google && !poolEditing.tokens;
   tokModeChanged();
 }
@@ -1930,6 +1939,94 @@ function tokModeChanged() {
     : "-----BEGIN PRIVATE KEY----- … (or pick the file above)";
 }
 $("#tok-mode").addEventListener("change", tokModeChanged);
+
+// ---- a token's method/path rules (ui/netpolicy.py), with what they'd do to its recent requests
+const NO_RULES_UI = new Set(["plain", "google", "appstoreconnect"]);   // App Store Connect: its Access preset
+const SUBST = new Set(["discord", "slack-bot", "slack-app"]);           // checked by the proxy service, not nono
+let rulesTimer = null, rulesSeq = 0;
+
+function tokRulesPresets(service, value) {
+  const sel = $("#tok-rules-preset"), ps = (poolData?.rulePresets || {})[service] || {};
+  sel.replaceChildren(el("option", { value: "", textContent: "None: only the rules below" }),
+    ...Object.entries(ps).map(([k, p]) => el("option", { value: k, textContent: p.label })));
+  sel.value = value in ps ? value : "";
+  sel.closest("label").hidden = !Object.keys(ps).length;
+}
+function tokRulesBody() {
+  const f = $("#add-tokens").elements;
+  const lines = (x) => x.value.split("\n").map((l) => l.trim()).filter(Boolean);
+  const body = { mode: f.rules_mode.value, preset: f.rules_preset.value,
+    allow: lines(f.rules_allow), ask: lines(f.rules_ask), deny: lines(f.rules_deny) };
+  return body.mode === "off" && !body.preset && !body.allow.length && !body.ask.length && !body.deny.length ? null : body;
+}
+function tokRulesChanged() {
+  const service = $("#tok-service").value, f = $("#add-tokens").elements;
+  const shown = !NO_RULES_UI.has(service);
+  $("#tok-rules").hidden = !shown;
+  if (!shown) return;
+  const caps = poolData?.nono || {};
+  const needNono = !SUBST.has(service) && !caps.rules;
+  $("#tok-rules-nono").hidden = !needNono;
+  $("#tok-rules-nono").textContent = `Enforcing Deny and Ask me rules needs nono ${caps.need || "0.82"} or later (this host has ${caps.version || "none"}): run bin/update-host. Allow rules work with it as it is.`;
+  $("#tok-rules-subst").hidden = !SUBST.has(service);
+  $("#tok-rules-body").hidden = f.rules_mode.value === "off" && !tokRulesBody();
+  const p = ((poolData?.rulePresets || {})[service] || {})[f.rules_preset.value];
+  $("#tok-rules-preset-detail").hidden = !p;
+  if (p) $("#tok-rules-preset-detail").textContent = [["Allows", p.allow], ["Asks about", p.ask], ["Denies", p.deny]]
+    .filter(([, l]) => l.length).map(([w, l]) => `${w}: ${l.slice(0, 12).join(", ")}${l.length > 12 ? `, and ${l.length - 12} more` : ""}`).join(". ") + ".";
+  clearTimeout(rulesTimer);
+  rulesTimer = setTimeout(tokRulesTest, 400);
+}
+async function tokRulesTest() {
+  const box = $("#tok-traffic"), id = poolEditing.tokens;
+  if ($("#tok-rules").hidden || $("#tok-rules-body").hidden) return;
+  if (!id) {
+    box.replaceChildren(el("p", { className: "hint", textContent: "Once the token is added and used, its recent requests show here with what these rules would do to them. Start with Audit to see before you enforce." }));
+    return;
+  }
+  const seq = ++rulesSeq, rules = tokRulesBody();
+  let res;
+  try {
+    res = rules ? await api("POST", `pool/tokens/${encodeURIComponent(id)}/rules/test`, { rules: { ...rules, mode: "audit" } })
+      : await api("GET", `pool/tokens/${encodeURIComponent(id)}/traffic`);
+  } catch (e) {
+    if (seq === rulesSeq) box.replaceChildren(el("p", { className: "form-msg err", textContent: e.message }));
+    return;
+  }
+  if (seq !== rulesSeq) return;
+  const s = res.summary, out = [];
+  for (const wn of res.warnings || []) out.push(el("p", { className: `lint ${wn.level}`, textContent: `${wn.entry}: ${wn.why}` }));
+  out.push(el("p", { className: "hint", textContent: !s.requests ? `No requests with this token in the last ${res.days} days.`
+    : `Last ${res.days} days: ${s.requests} request${s.requests === 1 ? "" : "s"}; these rules would refuse ${s.deny}`
+      + (s.ask ? ` and ask about ${s.ask}` : "") + "." }));
+  if (res.groups.length) {
+    const add = (kind, rule) => {
+      const ta = $("#add-tokens").elements[`rules_${kind}`];
+      if (!ta.value.split("\n").map((l) => l.trim()).includes(rule)) ta.value = (ta.value.trim() ? ta.value.trim() + "\n" : "") + rule;
+      tokRulesChanged();
+    };
+    const rows = res.groups.map((g) => {
+      const rule = `${g.method} ${g.shape}`;
+      const ab = el("button", { className: "btn ghost", type: "button", textContent: "+ allow" });
+      const db = el("button", { className: "btn ghost", type: "button", textContent: "+ deny" });
+      ab.addEventListener("click", () => add("allow", rule));
+      db.addEventListener("click", () => add("deny", rule));
+      return el("tr", { className: `would-${g.would}` },
+        el("td", { className: "mono", textContent: rule, title: `e.g. ${g.path}` }),
+        el("td", { textContent: String(g.count), title: g.denied ? `${g.denied} refused at the time` : "" }),
+        el("td", {}, el("span", { className: `pill ${g.would === "allow" ? "ok" : g.would === "ask" ? "warn" : "bad"}`,
+          textContent: g.would === "allow" ? "allowed" : g.would === "ask" ? "asks" : "refused" })),
+        el("td", { className: "muted mono", textContent: g.rule === "default" ? "no rule matches" : g.rule }),
+        el("td", { className: "acts" }, ab, db));
+    });
+    out.push(el("div", { className: "matrix-wrap" }, el("table", { className: "matrix traffic" },
+      el("thead", {}, el("tr", {}, ...["Request", "Count", "Would be", "Rule", ""].map((x) => el("th", { textContent: x })))),
+      el("tbody", {}, ...rows))));
+  }
+  box.replaceChildren(...out);
+}
+$("#tok-rules").addEventListener("input", tokRulesChanged);
+$("#tok-rules").addEventListener("change", tokRulesChanged);
 $("#tok-service").addEventListener("change", tokServiceChanged);
 $("#add-tokens").elements.asc_file.addEventListener("change", async (ev) => {
   const file = ev.target.files[0];
@@ -1984,7 +2081,8 @@ $("#add-tokens").addEventListener("submit", (ev) => {
       label: label.value, label_name: label.selectedOptions[0]?.textContent || "" } : undefined,
     asc: asc ? { key_id: f.asc_key_id.value.trim(), issuer_id: f.asc_issuer_id.value.trim(), preset: f.asc_preset.value } : undefined,
     custom: service === "custom" ? { upstream: f.upstream.value.trim(), env_var: f.env_var.value.trim(), mode: f.mode.value,
-      header: f.header.value.trim(), format: f.format.value.trim(), param: f.param.value.trim(), path: f.path.value.trim() } : undefined },
+      header: f.header.value.trim(), format: f.format.value.trim(), param: f.param.value.trim(), path: f.path.value.trim() } : undefined,
+    rules: NO_RULES_UI.has(service) ? undefined : tokRulesBody() },
     poolEditing.tokens);
 });
 
