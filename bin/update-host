@@ -71,6 +71,12 @@ if ! cmp -s pam.d/agent-sandboxes /etc/pam.d/agent-sandboxes; then
   sudo install -m 644 pam.d/agent-sandboxes /etc/pam.d/
 fi
 
+# nono at the release in nono.lock (agents already running keep theirs until restarted)
+if changed nono.lock bin/install-nono; then
+  say "nono"
+  bin/install-nono || note "nono wasn't updated; run bin/install-nono again later"
+fi
+
 # nono's profile and hook, as the install copies them
 for prof in claude-browser hermes-sandbox; do
   if [[ -d ~/.config/nono/profiles ]] && \

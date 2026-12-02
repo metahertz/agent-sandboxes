@@ -68,6 +68,7 @@ import builds  # noqa: E402
 import applesign  # noqa: E402
 import relay  # noqa: E402
 import shares  # noqa: E402
+import netpolicy  # noqa: E402
 
 COMPOSE_FILE = ROOT / "compose.workspace.yaml"
 CLAUDE_IN = ROOT / "bin" / "claude-in"
@@ -4081,7 +4082,7 @@ async def host_status() -> dict:
             "sudo": await user_manager(), "running": HOST_SHELL and await host_session_alive(), "git": git,
             "uiStale": source_version(UI_SOURCES) != UI_VERSION,
             "proxyStale": "version" in proxy and proxy["version"] != proxyd_source_version(),
-            "proxyError": proxy.get("error", "")}
+            "proxyError": proxy.get("error", ""), "nono": await asyncio.to_thread(netpolicy.nono_caps)}
 
 
 # --------------------------------------------------------------- sandbox proxy

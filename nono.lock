@@ -1,0 +1,7 @@
+# The nono release this host runs (bin/install-nono: bin/install-host installs it,
+# bin/update-host upgrades to it). The UI's network rules and approvals need 0.82.
+# Bump all three lines together: the SHA-256s are the release's .deb assets
+# (GitHub shows them as each asset's digest, and in its SHA256SUMS.txt).
+NONO_TAG=v0.82.0
+NONO_SHA256_amd64=c3bd8613bb9072123318afeeaf334ebdd736064f71f631c896fbd65ebddcbb94
+NONO_SHA256_arm64=fe6d06d68f77b8f696788d35f7cdd6c958b831f31619506c83c83cebf4c4dda8

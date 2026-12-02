@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server  # noqa: E402
+from netpolicy import LOG_EVENTS, LOG_KEY, LOG_LINE, parse_ts, unquote  # noqa: E402,F401
 
 OUT = server.ROOT / "monitoring" / "data" / "exporter"
 PROM = OUT / "workspaces.prom"
@@ -41,36 +42,7 @@ VM_UNIT_RE = re.compile(r"^aio-vm-(.+)\.service$")    # bin/microvm's systemd --
 INTERVAL = float(os.environ.get("AIO_EXPORTER_INTERVAL", "15"))
 DU_EVERY = 300                       # seconds between workspace disk-usage scans
 MAX_LOG = 20 * 1024 * 1024           # rotate nono-audit.ndjson (one old copy kept)
-# "<ts>  INFO proxy request allowed mode=external host=\"…\" port=443 …", and claude-in's markers
-LOG_LINE = re.compile(r"^(\d{4}-\d\d-\d\dT\S+Z)\s+(TRACE|DEBUG|INFO|WARN|ERROR|AIO)\s+(.*)$")
-# nono 0.80 writes key="value" fields after the message, 0.81 key=value in it (reason may
-# have spaces): a value runs to the next of these keys
-LOG_KEY = re.compile(r"\s(mode|host|port|method|decision|reason|denial_category|target|path|status|"
-                     r"endpoint_policy_action|endpoint_policy_rule|route_id|credential|action)=")
-LOG_EVENTS = {"proxy request allowed": "allow", "proxy request denied": "deny",
-              "l7 proxy response": "allow", "l7 endpoint policy decision": None}   # None: its decision=
 HOLD = 300                           # seconds an allowed endpoint-policy decision waits for its response
-
-
-def parse_ts(s: str) -> float | None:
-    """RFC 3339 with up to nanoseconds, as nono writes it."""
-    m = re.match(r"^(\S+?T\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)$", s)
-    if not m:
-        return None
-    frac = (m[2] or ".0")[:7]
-    try:
-        return datetime.fromisoformat(m[1] + frac + ("+00:00" if m[3] == "Z" else m[3])).timestamp()
-    except ValueError:
-        return None
-
-
-def unquote(v: str) -> str:
-    if v.startswith('"'):
-        try:
-            return json.loads(v)
-        except ValueError:
-            return v.strip('"')
-    return v
 
 
 def esc(v) -> str:

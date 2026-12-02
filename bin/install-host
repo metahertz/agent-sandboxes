@@ -16,8 +16,9 @@
 #   --no-image       don't pull the AIO sandbox image now (about 13 GB; the first
 #                    workspace pulls it otherwise)
 #
-# What it does: apt packages (Docker, tmux, python3, …), nono from its GitHub
-# release (checksum verified), the clone at ~/agent-sandboxes, nono's profiles
+# What it does: apt packages (Docker, tmux, python3, …), the clone at
+# ~/agent-sandboxes, nono from its GitHub release (pinned in nono.lock,
+# checksum verified), nono's profiles
 # and hook, the system units rendered for this user (bin/render-host-file),
 # PAM sign-in, lingering for your systemd --user instance, and starts the
 # services. Re-running it is safe: it skips what's done and updates the rest.
@@ -86,20 +87,6 @@ for g in "${groups[@]}"; do
   id -nG | tr ' ' '\n' | grep -qx "$g" || sudo usermod -aG "$g" "$USER"
 done
 
-say "nono"
-if ! command -v nono >/dev/null; then
-  rel=$(curl -fsSL https://api.github.com/repos/nolabs-ai/nono/releases/latest)
-  tag=$(jq -r .tag_name <<<"$rel")
-  deb="nono-cli_${tag#v}_${arch}.deb"
-  tmp=$(mktemp -d)
-  curl -fsSL -o "$tmp/$deb" "https://github.com/nolabs-ai/nono/releases/download/$tag/$deb"
-  curl -fsSL -o "$tmp/SHA256SUMS.txt" "https://github.com/nolabs-ai/nono/releases/download/$tag/SHA256SUMS.txt"
-  (cd "$tmp" && grep " $deb\$" SHA256SUMS.txt | sha256sum -c -) || die "nono's checksum didn't match"
-  sudo apt-get install -y -q "$tmp/$deb"
-  rm -rf "$tmp"
-fi
-nono --version
-
 say "agent-sandboxes ($BRANCH) in $ROOT"
 if [[ -d $ROOT/.git ]]; then
   git -C "$ROOT" fetch -q origin "$BRANCH"
@@ -110,6 +97,9 @@ else
 fi
 cd "$ROOT"
 git log -1 --format='    %h %s'
+
+say "nono (the release in nono.lock)"
+bin/install-nono
 
 if (( CLAUDE )) && [[ ! -x $HOME/.local/bin/claude ]]; then
   say "Claude Code"
