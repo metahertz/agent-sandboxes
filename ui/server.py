@@ -2009,6 +2009,7 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
             if (v := plain_value(tid)) is not None:
                 plain[meta["env_var"]] = v
             continue
+        if substituted(meta):
             subst_env[meta["env_var"]] = token_placeholder(name, tid)
             subst_hosts += meta["substitute_hosts"] + meta.get("allow_hosts", [])
             continue
