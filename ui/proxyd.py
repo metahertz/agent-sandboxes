@@ -52,6 +52,7 @@ from common import (CONTAINER_PROXY_PORT, HTTP_BRIDGE, MAX_HEAD, NAME_RE, NONO_L
                     is_microvm, load_policy, load_ws, parse_net_entry, proxyd_source_version, token_meta, unsafe_ip,
                     vm_browser, vm_cid, vm_proxy_port, wants_ws_proxy)
 from common import CONTAINER_PROXY_SECRETS, substitution_tokens, substitutions  # noqa: E402
+from common import APPROVALS, APPROVAL_TIMEOUT, ROOT, approval_sock  # noqa: E402
 import netpolicy  # noqa: E402
 import gbroker  # noqa: E402
 import builds  # noqa: E402
@@ -382,6 +383,145 @@ async def open_egress_filter(ws: dict[str, str]):
 def close_egress_filter(name: str):
     if s := egress_listeners.pop(name, None):
         s.close()
+
+
+# --------------------------------------------------------------- live approvals
+# A workspace with "Ask me instead of blocking" has nono's approval webhook
+# pointed at a Unix socket here (approval_sock): for a host its allowlist
+# doesn't have, or a request a token's "Ask me" rule covers, nono POSTs the
+# request and waits for {"decision": "granted" | "denied" | "timeout"}. The
+# request waits here for the UI (control ops approvals / decide), so a UI
+# restart doesn't lose it; this service restarting drops the connection, and
+# nono refuses. An "always" answer covers the rest of that agent session.
+
+APPROVAL_LOG = ROOT / "ui" / "approvals.log"
+approval_servers: dict[str, asyncio.Server] = {}
+pending: dict[str, dict] = {}                     # id -> the request, as the UI sees it
+pending_futures: dict[str, asyncio.Future] = {}
+session_grants: set[tuple] = set()                # (workspace, session, scope): "always" answers
+
+
+def approval_scope(name: str, r: dict) -> tuple:
+    if r.get("capability_type") == "network":
+        return (name, r.get("session_id"), "net", str(r.get("host", "")).lower(), r.get("port"))
+    return (name, r.get("session_id"), "ep", r.get("route_id"), r.get("upstream"), r.get("method"),
+            r.get("rule_label") or r.get("path"))
+
+
+def approval_log(msg: str):
+    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {msg}"
+    print(f"approval {msg}", flush=True)
+    try:
+        with APPROVAL_LOG.open("a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def on_allowlist(name: str, host: str, port: int) -> bool:
+    for x in load_policy(name)["network"]["allow"]:
+        if netpolicy.is_url_entry(x):
+            continue
+        h, lo, hi = parse_net_entry(x, "", True)
+        if host_matches(h, host) and (not lo or lo <= port <= hi):
+            return True
+    return False
+
+
+def describe(r: dict) -> str:
+    if r.get("capability_type") == "network":
+        return f"{r.get('host')}:{r.get('port')}"
+    return f"{r.get('method')} {r.get('upstream')}{r.get('path')} ({r.get('route_id')})"
+
+
+async def handle_approval(reader, w, name: str):
+    """One webhook request from nono (HTTP/1.1 POST, JSON body)."""
+    try:
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 15)
+        lines = head[:-4].decode("latin-1").split("\r\n")
+        headers = {k.strip().lower(): v.strip() for k, _, v in (x.partition(":") for x in lines[1:])}
+        body = json.loads(await asyncio.wait_for(read_body(reader, headers, 64 << 10), 15))
+        r = body.get("request") or {}
+        kind = r.get("capability_type")
+        try:
+            budget = float(headers.get("x-nono-timeout-secs") or APPROVAL_TIMEOUT)
+        except ValueError:
+            budget = APPROVAL_TIMEOUT
+        if kind not in ("network", "endpoint"):
+            decision = {"decision": "denied", "reason": "agent-sandboxes only answers network and endpoint requests"}
+        elif kind == "network" and on_allowlist(name, str(r.get("host", "")).lower(), int(r.get("port") or 0)):
+            decision = {"decision": "granted"}     # allowed since the agent started (e.g. "Always allow")
+            approval_log(f"workspace={name} {describe(r)} granted (on the allowlist now)")
+        elif approval_scope(name, r) in session_grants:
+            decision = {"decision": "granted"}
+            approval_log(f"workspace={name} {describe(r)} granted (always, this session)")
+        else:
+            rid = str(r.get("request_id") or os.urandom(8).hex())[:64]
+            item = {"id": rid, "workspace": name, "type": kind, "created": time.time(),
+                    "deadline": time.time() + max(1.0, budget - 2), "reason": r.get("reason"),
+                    **{k: r.get(k) for k in ("host", "port", "route_id", "credential_route", "upstream", "method",
+                                             "path", "rule_label", "session_id")}}
+            fut = asyncio.get_running_loop().create_future()
+            pending[rid], pending_futures[rid] = item, fut
+            approval_log(f"workspace={name} {describe(r)} waiting id={rid}")
+            try:
+                ans = await asyncio.wait_for(fut, max(1.0, budget - 2))
+                decision = {"decision": "granted" if ans["grant"] else "denied",
+                            **({} if ans["grant"] else {"reason": "refused in agent-sandboxes"})}
+                if ans["grant"] and ans.get("always"):
+                    session_grants.add(approval_scope(name, r))
+                approval_log(f"workspace={name} {describe(r)} {decision['decision']}"
+                             f"{' (always)' if ans.get('always') else ''} id={rid}")
+            except asyncio.TimeoutError:
+                decision = {"decision": "timeout"}
+                approval_log(f"workspace={name} {describe(r)} timed out id={rid}")
+            finally:
+                pending.pop(rid, None)
+                pending_futures.pop(rid, None)
+        out = json.dumps(decision).encode()
+        w.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                + f"Content-Length: {len(out)}\r\n\r\n".encode() + out)
+        await w.drain()
+    except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
+        pass
+    finally:
+        w.close()
+
+
+def decide(rid: str, grant: bool, always: bool) -> bool:
+    fut = pending_futures.get(rid)
+    if not fut or fut.done():
+        return False
+    fut.set_result({"grant": grant, "always": always})
+    return True
+
+
+async def open_approvals(name: str):
+    path = approval_sock(name)
+    try:
+        APPROVALS.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        old = os.umask(0o077)
+        try:
+            approval_servers[name] = await asyncio.start_unix_server(
+                lambda r, w: handle_approval(r, w, name), str(path), limit=MAX_HEAD)
+        finally:
+            os.umask(old)
+    except OSError as e:
+        problem(name, "approvals", f"Can't listen for '{name}''s approvals on {path}: {e.strerror}")
+        return
+    problem(name, "approvals", None)
+
+
+def close_approvals(name: str):
+    if s := approval_servers.pop(name, None):
+        s.close()
+        approval_sock(name).unlink(missing_ok=True)
+    for rid, item in list(pending.items()):
+        if item["workspace"] == name:
+            decide(rid, False, False)
+    for g in [g for g in session_grants if g[0] == name]:
+        session_grants.discard(g)
 
 
 # --------------------------------------------------------------- HTTP API bridge
@@ -834,6 +974,11 @@ async def sync(restart: list[str] = ()) -> dict[str, list[str]]:
             seen.add(name)
             if name not in egress_listeners:
                 await open_egress_filter(ws)
+            if load_policy(name)["network"].get("ask"):
+                if name not in approval_servers:
+                    await open_approvals(name)
+            elif name in approval_servers:
+                close_approvals(name)
             if is_microvm(ws):
                 await open_vm_relay()
                 if vm_browser(ws):
@@ -853,8 +998,10 @@ async def sync(restart: list[str] = ()) -> dict[str, list[str]]:
                 close_container_forwarder(name)
                 problem(name, "forwarder", None)
                 stop_container_proxy(name)
-        for name in (set(egress_listeners) | set(container_forwarders) | set(container_proxies)) - seen:
+        for name in (set(egress_listeners) | set(container_forwarders) | set(container_proxies)
+                     | set(approval_servers)) - seen:
             close_egress_filter(name)
+            close_approvals(name)
             close_container_forwarder(name)
             stop_container_proxy(name)
             denied.pop(name, None)
@@ -880,7 +1027,8 @@ def status() -> dict:
             "port_filters": sorted(egress_listeners), "forwarders": sorted(container_forwarders),
             "container_proxies": {n: "running" if n in container_proxy_procs else "starting"
                                   for n in sorted(container_proxies)},
-            "port_filter_denied": denied, "problems": [m for m in problems.values()]}
+            "port_filter_denied": denied, "problems": [m for m in problems.values()],
+            "approvals": sorted(approval_servers), "pending_approvals": len(pending)}
 
 
 async def handle_control(reader, w):
@@ -891,6 +1039,10 @@ async def handle_control(reader, w):
             res = {"ok": True, "errors": await sync(restart), "version": VERSION}
         elif req.get("op") == "status":
             res = status()
+        elif req.get("op") == "approvals":
+            res = {"approvals": sorted(pending.values(), key=lambda x: x["created"]), "now": time.time()}
+        elif req.get("op") == "decide":
+            res = {"ok": decide(str(req.get("id", "")), req.get("decision") == "grant", req.get("always") is True)}
         elif req.get("op") == "denials":
             res = {"denials": list(denied_recent.get(str(req.get("name", "")), ()))}
         elif req.get("op") == "traffic":

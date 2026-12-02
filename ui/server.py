@@ -61,7 +61,8 @@ from common import (CONTAINER_PROXY_PORT, CONTAINER_PROXY_SECRETS, DEFAULT_POLIC
                     container_password_path, container_profile_path, die_with_parent, egress_port, is_archived,
                     is_dormant, hermes_off, features, FEATURES_ENV,
                     is_microvm, load_policy, load_ws, parse_net_entry, policy_path, proxyd_source_version, read_env,
-                    set_archived, substituted, token_meta, token_placeholder, vm_browser, vm_cid, ws_agent, NONO_LOGS)
+                    set_archived, substituted, token_meta, token_placeholder, vm_browser, vm_cid, ws_agent, NONO_LOGS,
+                    APPROVAL_TIMEOUT, approval_sock)
 import auth  # noqa: E402
 import gbroker  # noqa: E402
 import builds  # noqa: E402
@@ -550,6 +551,11 @@ async def api(req: Request, w):
         return await builds_api(req, parts[1:], w)
     if parts and parts[0] == "shares":
         return await shares_api(req, parts[1:], w)
+    if parts and parts[0] == "approvals":
+        try:
+            return await approvals_api(req, parts[1:], w)
+        except (ValueError, json.JSONDecodeError) as e:
+            return await send_json(w, {"error": str(e)}, 400)
 
     if len(parts) < 2 or parts[0] != "workspaces":
         return await respond(w, 404, "Not found\n")
@@ -798,6 +804,10 @@ async def status_all() -> list[dict]:
     vms = await vm_states()
     guests = shares.connected_by_workspace()
     gateways = await gateway_states()
+    waiting: dict[str, int] = {}
+    if any(load_policy(ws.get("WS_NAME", ""))["network"].get("ask") for ws in all_ws()):
+        for x in (await proxyd({"op": "approvals"}, timeout=3)).get("approvals", []):
+            waiting[x["workspace"]] = waiting.get(x["workspace"], 0) + 1
     out = []
     for ws in all_ws():
         n = ws.get("WS_NAME", "")
@@ -819,6 +829,7 @@ async def status_all() -> list[dict]:
                                 else gateway_word(gateways.get(n))),
                     "sshKeys": len(pol["ssh_keys"]), "tokens": len(pol["tokens"]),
                     "network": pol["network"]["mode"], "builds": pol["builds"],
+                    "ask": pol["network"].get("ask", False), "waiting": waiting.get(n, 0),
                     "policyPending": not vm and claude.get(n) == "running" and policy_pending(ws),
                     "setup": hermes_setup_summary(pol) if ws_agent(ws) == "hermes" else None})
     return out
@@ -1327,7 +1338,9 @@ def validate_policy(body: dict) -> dict:
     pol["network"] = {"mode": net.get("mode", "claude-code"), "container": net.get("container", "open"),
                       "allow": clean_net_list(net.get("allow", []), "Allowed hosts", ports_ok=True),
                       "deny": clean_net_list(net.get("deny", []), "Blocked hosts", ports_ok=False),
-                      "listen": clean_listen(net.get("listen", []))}
+                      "listen": clean_listen(net.get("listen", [])), "ask": net.get("ask") is True}
+    if pol["network"]["ask"] and pol["network"]["mode"] == "open":
+        raise ValueError("Ask me instead of blocking: there's nothing to ask about with Unfiltered internet")
     lim = body.get("limits", {}) or {}
     mem = str(lim.get("memory", "") or "").strip().upper()
     if mem and not MEM_RE.match(mem):
@@ -2048,9 +2061,16 @@ def write_hermes_files(ws: dict[str, str], pol: dict):
     (managed / "config.yaml").chmod(0o644)
 
 
+def port_filter_in_use(pol: dict) -> bool:
+    """nono hands this workspace's CONNECTs to our port filter (host:port
+    entries, Discord/Slack tokens): it then can't ask about unlisted hosts."""
+    return any(parse_net_entry(x, "", True)[1] for x in pol["network"]["allow"] if not netpolicy.is_url_entry(x)) \
+        or any(substituted(token_meta(t)) for t in pol["tokens"])
+
+
 def approvals_on(ws: dict[str, str], pol: dict) -> bool:
-    """Whether nono asks the UI (live approvals) for this workspace: commit 5."""
-    return False
+    """Whether nono asks the UI (live approvals, through the proxy service)."""
+    return bool(pol["network"].get("ask")) and netpolicy.nono_caps()["approvals"]
 
 
 def render_profile(ws: dict[str, str], pol: dict) -> dict:
@@ -2138,6 +2158,13 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
             have = net.get("allow_domain", [])
             net["allow_domain"] = have + [h for h in dict.fromkeys(subst_hosts) if h not in have]
         net["upstream_proxy"] = f"127.0.0.1:{egress_port(ws)}"
+    if approvals_on(ws, pol):
+        # nono asks instead of refusing: hosts off the allowlist (CONNECTs it
+        # handles itself, not those it forwards to the port filter) and tokens'
+        # "Ask me" rules; the proxy service holds the question for the UI
+        net["approval_backends"] = {"aio": {"type": "webhook", "url": f"unix://{approval_sock(name)}",
+                                            "timeout_secs": APPROVAL_TIMEOUT}}
+        net["approval_defaults"] = {"backend": "aio"}
     env = {**plain, "SSH_AUTH_SOCK": str(agent_sock(name)),
            "GIT_SSH_COMMAND": f"ssh -F {st / 'ssh_config'}"}
     if telemetry:
@@ -2563,6 +2590,68 @@ async def blocked(ws: dict[str, str]) -> dict:
     return {"blocked": out, "days": BLOCKED_DAYS}
 
 
+async def save_and_apply(ws: dict[str, str], old: dict, pol: dict) -> list[str]:
+    """Save a checked policy and apply what applies at once (the agent's
+    keys, CLAUDE.md, the VM's or container's proxy); notes for the user."""
+    name = ws["WS_NAME"]
+    save_policy(name, pol)
+    if old["ssh_keys"] != pol["ssh_keys"]:
+        await sync_agent(name)
+    if ws_agent(ws) == "claude":
+        sync_claude_md(ws)
+    if old["network"].get("ask") != pol["network"]["ask"]:
+        await sync_proxies(name)        # the proxy service opens or closes the approval socket
+    if is_microvm(ws):
+        return await apply_vm_policy(ws, old, pol)
+    notes = await apply_container_network(ws, old)
+    return notes + await apply_container_limits(ws, old, pol, notes)
+
+
+async def approvals_api(req: Request, parts: list[str], w):
+    """Live approvals: what nono is waiting on (GET), and an answer (POST
+    approvals/<id> {decision: grant | deny, always, confirm})."""
+    if parts == [] and req.method == "GET":
+        res = await proxyd({"op": "approvals"}, timeout=5)
+        items = res.get("approvals", [])
+        for x in items:
+            if x["type"] == "network":
+                x["warnings"] = netpolicy.lint_entry(str(x.get("host") or ""))
+        return await send_json(w, {"approvals": items, "now": res.get("now", time.time()),
+                                   "error": res.get("error", "")})
+    if len(parts) == 1 and req.method == "POST":
+        body = json.loads(req.body or b"{}")
+        grant, always = body.get("decision") == "grant", body.get("always") is True
+        res = await proxyd({"op": "approvals"}, timeout=5)
+        item = next((x for x in res.get("approvals", []) if x["id"] == parts[0]), None)
+        if not item:
+            return await send_json(w, {"error": "That request isn't waiting any more (answered, or timed out)"}, 404)
+        notes, entry = [], ""
+        if grant and always and item["type"] == "network" and (ws := load_ws(item["workspace"])):
+            entry = str(item["host"]).lower()
+            warnings = netpolicy.lint_entry(entry)
+            if any(x["level"] == "danger" for x in warnings) and body.get("confirm") is not True:
+                return await send_json(w, {"error": "Allowing this for good widens what the agent can reach",
+                                           "needsConfirm": True, "warnings": warnings}, 409)
+        ok = (await proxyd({"op": "decide", "id": parts[0], "decision": "grant" if grant else "deny",
+                            "always": always}, timeout=5)).get("ok")
+        if not ok:
+            return await send_json(w, {"error": "That request isn't waiting any more (answered, or timed out)"}, 404)
+        if entry:
+            # For good: on the allowlist (all its ports), so later sessions don't ask
+            old = load_policy(ws["WS_NAME"])
+            if not allowed_now(old, entry, int(item.get("port") or 443)):
+                pol = json.loads(json.dumps(old))
+                pol["network"]["allow"] = old["network"]["allow"] + [entry]
+                try:
+                    pol = {**validate_policy(pol), "tags": old["tags"]}
+                    notes = await save_and_apply(ws, old, pol)
+                    notes.insert(0, f"Added {entry} to {ws['WS_NAME']}'s allowlist.")
+                except (OSError, ValueError) as e:
+                    notes = [f"Allowed for this session, but not added to the allowlist: {e}"]
+        return await send_json(w, {"ok": True, "notes": notes})
+    return await respond(w, 404, "Not found\n")
+
+
 async def policy_api(ws: dict[str, str], req: Request, w):
     name = ws["WS_NAME"]
     if req.method == "PUT":
@@ -2593,20 +2682,15 @@ async def policy_api(ws: dict[str, str], req: Request, w):
         if any(x["level"] == "danger" for x in warnings) and body.get("confirm") is not True:
             return await send_json(w, {"error": "This change widens what the agent can reach: confirm it",
                                        "needsConfirm": True, "warnings": warnings}, 409)
+        if pol["network"]["ask"] and not old["network"].get("ask") and not netpolicy.nono_caps()["approvals"]:
+            caps = netpolicy.nono_caps()
+            return await send_json(w, {"error": f"Ask me instead of blocking needs nono {caps['need']} or later "
+                                                f"(this host has {caps['version'] or 'none'}): run bin/update-host"}, 400)
         pol["tags"] = old["tags"]           # edited on their own (PUT …/tags)
-        save_policy(name, pol)
-        if old["ssh_keys"] != pol["ssh_keys"]:
-            await sync_agent(name)
         try:
-            if ws_agent(ws) == "claude":
-                sync_claude_md(ws)
+            notes = await save_and_apply(ws, old, pol)
         except (OSError, ValueError) as e:
             return await send_json(w, {"error": f"Saved, but CLAUDE.md: {e}"}, 500)
-        if is_microvm(ws):
-            notes = await apply_vm_policy(ws, old, pol)
-        else:
-            notes = await apply_container_network(ws, old)
-            notes += await apply_container_limits(ws, old, pol, notes)
         if warnings:
             print(f"policy workspace={name} widened: " + "; ".join(f"{x['entry']} ({x['level']})" for x in warnings),
                   flush=True)
@@ -2616,6 +2700,7 @@ async def policy_api(ws: dict[str, str], req: Request, w):
     running = rc == 0 and "0" in out.split()
     return await send_json(w, {"policy": load_policy(name), "pending": running and policy_pending(ws),
                                "notes": notes, "warnings": warnings,
+                               "ask": {"nono": netpolicy.nono_caps(), "portFilter": port_filter_in_use(load_policy(name))},
                                "chatShares": shares.chat_guests(name) if ws_agent(ws) == "hermes" else []})
 
 

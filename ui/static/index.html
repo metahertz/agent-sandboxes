@@ -258,6 +258,8 @@
               <label>Block <span class="muted">(hosts or IP addresses; wins over everything else)</span>
                 <textarea name="deny" rows="4" spellcheck="false" placeholder="pastebin.com"></textarea></label>
             </div>
+            <label class="check"><input type="checkbox" name="ask"> <span><strong>Ask me instead of blocking</strong> <span class="muted">— a host off the allowlist, or a call a token's <em>Ask me</em> rule covers, waits up to 90 seconds for you to allow or refuse it, from any page here (and a notification, if you allow them)</span></span></label>
+            <p class="hint" id="acc-ask-why" hidden></p>
             <div id="acc-blocked" class="blocked"></div>
             <div class="sandbox-only">
             <label>Listen ports <span class="muted">(servers Claude runs, e.g. a dev server: <code>8000</code> or <code>8000-8010</code>, 1024–65535; Claude can connect to them on localhost)</span>
@@ -1193,5 +1195,13 @@
     </section>
   </main>
 </div>
+<button id="approvals-pill" class="approvals-pill" type="button" hidden aria-haspopup="dialog"></button>
+<dialog id="approvals-tray" class="approvals-tray" aria-labelledby="approvals-title">
+  <div class="tray-head"><h3 id="approvals-title">Waiting for you</h3>
+    <button class="btn ghost" type="button" id="approvals-close">Close</button></div>
+  <div id="approvals-list"></div>
+  <p class="hint">The agent's request waits while you decide; with no answer it's refused. <em>Always</em> adds a host to the workspace's allowlist (all its ports), or allows a token call for the rest of the agent's session.</p>
+  <p class="form-msg" id="approvals-msg" role="status"></p>
+</dialog>
 </body>
 </html>

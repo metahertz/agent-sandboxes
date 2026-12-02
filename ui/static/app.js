@@ -86,7 +86,85 @@ async function refresh() {
   noteSeen();
   renderList();
   renderDetail();
+  updateApprovals();
 }
+
+// ------------------------------------------------------------------ live approvals (nono asks; the proxy service holds it)
+
+let approvalsTotal = 0, approvalsTick = null;
+function updateApprovals() {
+  const total = state.workspaces.reduce((n, w) => n + (w.waiting || 0), 0);
+  const pill = $("#approvals-pill");
+  pill.hidden = !total;
+  pill.textContent = `${total} waiting for you`;
+  if (total > approvalsTotal && document.hidden && "Notification" in window && Notification.permission === "granted") {
+    const who = state.workspaces.filter((w) => w.waiting).map((w) => w.name).join(", ");
+    try { new Notification("Agent Sandboxes", { body: `${who}: a request is waiting for you`, tag: "aio-approvals" }); } catch { /* not allowed here */ }
+  }
+  approvalsTotal = total;
+  if ($("#approvals-tray").open) loadApprovals();
+}
+const secsLeft = (deadline, skew) => Math.max(0, Math.round(deadline - (Date.now() / 1000 - skew)));
+async function loadApprovals() {
+  let res;
+  try { res = await api("GET", "approvals"); } catch (e) { $("#approvals-msg").textContent = e.message; return; }
+  const skew = Date.now() / 1000 - res.now;
+  const list = $("#approvals-list");
+  if (!res.approvals.length) {
+    list.replaceChildren(el("p", { className: "muted", textContent: res.error || "Nothing is waiting." }));
+    return;
+  }
+  list.replaceChildren(...res.approvals.map((x) => {
+    const net = x.type === "network";
+    const what = net ? `${x.host}:${x.port}` : `${x.method} ${x.upstream}${x.path}`;
+    const left = el("span", { className: "muted", textContent: `${secsLeft(x.deadline, skew)} s left` });
+    left.dataset.deadline = String(x.deadline);
+    const btn = (label, cls, body) => {
+      const b = el("button", { className: `btn ${cls}`, type: "button", textContent: label });
+      b.addEventListener("click", () => answerApproval(x, body));
+      return b;
+    };
+    const parts = [
+      el("div", {}, el("strong", { textContent: x.workspace }), " ",
+        el("span", { className: "muted", textContent: net ? "wants to reach" : `wants to call, with token ${x.credential_route || x.route_id}` })),
+      el("div", { className: "mono what", textContent: what })];
+    if (x.rule_label) parts.push(el("div", { className: "muted", textContent: `rule: ${x.rule_label}` }));
+    if (x.reason) parts.push(el("div", { className: "muted", textContent: x.reason }));
+    for (const wn of x.warnings || []) parts.push(el("p", { className: `lint ${wn.level}`, textContent: wn.why }));
+    parts.push(el("div", { className: "row" }, btn("Allow once", "primary", { decision: "grant" }),
+      btn(net ? `Always allow ${x.host}` : "Allow for this session", "", { decision: "grant", always: true }),
+      btn("Refuse", "ghost danger", { decision: "deny" }), left));
+    return el("div", { className: "approval" }, ...parts);
+  }));
+  clearInterval(approvalsTick);
+  approvalsTick = setInterval(() => {
+    if (!$("#approvals-tray").open) return clearInterval(approvalsTick);
+    $$("#approvals-list [data-deadline]").forEach((x) => {
+      x.textContent = `${secsLeft(Number(x.dataset.deadline), skew)} s left`;
+    });
+  }, 1000);
+}
+async function answerApproval(x, body) {
+  const msg = $("#approvals-msg");
+  msg.textContent = "";
+  try {
+    let res;
+    try {
+      res = await api("POST", `approvals/${encodeURIComponent(x.id)}`, body);
+    } catch (e) {
+      if (!e.data?.needsConfirm) throw e;
+      if (!await confirmWarnings(e.data.warnings, `Always allowing ${x.host}`)) return;
+      res = await api("POST", `approvals/${encodeURIComponent(x.id)}`, { ...body, confirm: true });
+    }
+    msg.textContent = (res.notes || []).join(" ");
+  } catch (e) {
+    msg.textContent = e.message;
+  }
+  await loadApprovals();
+  refresh();
+}
+$("#approvals-pill").addEventListener("click", () => { $("#approvals-tray").showModal(); loadApprovals(); });
+$("#approvals-close").addEventListener("click", () => $("#approvals-tray").close());
 
 // ------------------------------------------------------------------ sidebar: activity, filter, sort, groups
 
@@ -154,6 +232,10 @@ function wsRow(w, act) {
   const mark = el("span", { className: `act ${act}`, title: ACT_TITLE[act] || "" });
   mark.hidden = !act;
   b.append(el("span", { className: "n" }, mark, el("span", { className: "label", textContent: w.name })));
+  if (w.waiting) {
+    b.querySelector(".n").append(el("span", { className: "waiting", textContent: `⏳${w.waiting}`,
+      title: `${w.waiting} request${w.waiting === 1 ? "" : "s"} waiting for you (the pill at the bottom)` }));
+  }
   if ((w.guests || []).length) {
     b.querySelector(".n").append(el("span", { className: "guests", textContent: `👥${w.guests.length}`,
       title: `Guests in the terminal: ${w.guests.join(", ")}` }));
@@ -1525,7 +1607,7 @@ async function loadAccess() {
   $("#acc-msg").classList.remove("err");
   $("#acc-port").textContent = `(127.0.0.1:${w.port})`;
   try {
-    const [{ policy, chatShares }, pool] = await Promise.all([api("GET", wsPath(w.name, "/policy")), api("GET", "pool")]);
+    const [{ policy, chatShares, ask }, pool] = await Promise.all([api("GET", wsPath(w.name, "/policy")), api("GET", "pool")]);
     if (current()?.name !== w.name) return;
     const ssh = $("#acc-ssh");
     ssh.replaceChildren(...pool.ssh.map((k) =>
@@ -1545,6 +1627,8 @@ async function loadAccess() {
       el("label", { className: "check" }, el("input", { type: "radio", name: "mode", value: mode, checked: policy.network.mode === mode }),
         el("span", {}, el("strong", { textContent: mode }), " ", el("span", { className: "muted", textContent: desc })))));
     form.elements.allow.value = policy.network.allow.join("\n");
+    form.elements.ask.checked = !!policy.network.ask;
+    renderAskWhy(ask, policy);
     loadBlocked(w.name);
     form.elements.deny.value = policy.network.deny.join("\n");
     form.elements.listen.value = (policy.network.listen || []).join(", ");
@@ -1628,7 +1712,8 @@ async function saveAccess(restart) {
     tokens,
     signing: $$('input[name="signing"]:checked', form).map((i) => i.value),
     network: { mode: form.elements.mode?.value || "claude-code", allow: allowLines(form.elements.allow.value), deny: lines(form.elements.deny.value),
-      container: form.elements.container.value || "open", listen: lines(form.elements.listen.value) },
+      container: form.elements.container.value || "open", listen: lines(form.elements.listen.value),
+      ask: form.elements.ask.checked },
     limits: { memory: form.elements.memory.value.trim(), pids: Number(form.elements.pids.value || 0),
       cpus: Number(form.elements.cpus.value || 0), disk: form.elements.disk.value.trim(),
       browser_memory: form.elements.browser_memory.value.trim(), browser_cpus: Number(form.elements.browser_cpus.value || 0) },
@@ -1672,6 +1757,20 @@ async function saveAccess(restart) {
   await refresh();
 }
 $("#access-form").addEventListener("submit", (ev) => { ev.preventDefault(); saveAccess(false); });
+
+function renderAskWhy(ask, policy) {
+  const why = $("#acc-ask-why"), box = $("#access-form").elements.ask, notes = [];
+  if (ask && !ask.nono.approvals) notes.push(`Needs nono ${ask.nono.need} or later (this host has ${ask.nono.version || "none"}): run bin/update-host.`);
+  if (ask?.portFilter) notes.push("This workspace's connections go through the port filter (host:port entries, or Discord/Slack tokens), so nono can't ask about hosts off the allowlist; tokens' Ask me rules still ask.");
+  if (policy.network.mode === "open") notes.push("With Unfiltered internet there's nothing to ask about.");
+  box.disabled = !box.checked && (!ask?.nono.approvals || policy.network.mode === "open");
+  why.hidden = !notes.length;
+  why.textContent = notes.join(" ");
+}
+$("#access-form").elements.ask.addEventListener("change", (ev) => {
+  // a notification when a request waits while this tab is in the background
+  if (ev.target.checked && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
+});
 
 // ---- Recently blocked: what nono and the port filter refused, with one-click Allow
 const ago = (t) => {

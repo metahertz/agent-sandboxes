@@ -24,6 +24,8 @@ SSH_POOL = SECRETS / "ssh"
 TOKEN_POOL = SECRETS / "tokens"
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "agent-sandboxes"
 PROXYD_SOCK = RUNTIME / "proxyd.sock"   # the proxy service's control socket (the UI's requests)
+APPROVALS = RUNTIME / "approvals"       # <workspace>.sock: nono's approval webhook, served by the proxy service
+APPROVAL_TIMEOUT = 90                   # seconds nono waits for an answer (then it refuses)
 SANDBOX_PORTS = range(8101, 8200)
 EGRESS_PORT_OFFSET = -1000        # a workspace's port filter (host:port allow entries) is on 7101
 # nono only injects tokens into plain-HTTP upstreams on loopback: HTTP API
@@ -57,7 +59,8 @@ DEFAULT_POLICY = {"ssh_keys": [], "tokens": [], "claude_md": False, "vm_browser"
                   "builds": False,      # Apple builds: the aio-builds MCP server (ui/builds.py)
                   "signing": [],        # Apple signing identities it may sign with (ui/applesign.py)
                   "tags": [],           # sidebar groups; the UI's only, nothing is enforced by them
-                  "network": {"mode": "claude-code", "allow": [], "deny": [], "container": "open", "listen": []},
+                  "network": {"mode": "claude-code", "allow": [], "deny": [], "container": "open", "listen": [],
+                              "ask": False},     # live approvals: nono asks the UI instead of refusing
                   "limits": {"memory": "", "pids": 0, "cpus": 0, "disk": "",
                              "browser_memory": "", "browser_cpus": 0},
                   # Hermes workspaces: its model provider (a pool token's route, or a URL
@@ -236,6 +239,11 @@ def substitution_tokens(name: str) -> list[tuple[str, dict, bytes]]:
             except OSError:
                 continue
     return out
+
+
+def approval_sock(name: str) -> Path:
+    """Outside anything a sandbox may write: nono refuses to start otherwise."""
+    return APPROVALS / f"{name}.sock"
 
 
 def token_meta(tid: str) -> dict | None:
