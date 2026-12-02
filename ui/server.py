@@ -127,7 +127,8 @@ TMUX = ["tmux", "-L", "agent-sandboxes", "-f", str(TMUX_CONF)]
 HOST_SHELL = os.environ.get("AIO_HOST_SHELL", "1") != "0"
 TMUX_HOST = ["tmux", "-L", "agent-sandboxes-host", "-f", str(ROOT / "ui" / "tmux-host.conf")]
 HOST_SESSION = "host"
-UI_SOURCES = [Path(__file__).resolve(), Path(__file__).resolve().with_name("common.py")]
+UI_SOURCES = [Path(__file__).resolve(), Path(__file__).resolve().with_name("common.py"),
+              Path(__file__).resolve().with_name("netpolicy.py")]
 ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 HEADER_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 # A plain value goes into env files (Docker's, systemd's, /etc/environment)
@@ -1083,6 +1084,8 @@ async def claude_start(ws: dict[str, str], w):
         return await send_json(w, {"ok": True, "note": "already running"})
     if rc == 0:   # exists but exited: replace it
         await run(*TMUX, "kill-session", "-t", session)
+    if problems := await preflight(ws, render_profile(ws, load_policy(name))):
+        return await send_json(w, {"ok": False, "error": "Not starting: " + " ".join(problems)}, 409)
     rc, out, err = await run(*TMUX, "new-session", "-d", "-s", session, "-x", "160", "-y", "45",
                              "-c", ws["WS_DIR"], str(CLAUDE_IN), name)
     return await send_json(w, {"ok": rc == 0, "error": err.strip()}, 200 if rc == 0 else 500)
@@ -2326,6 +2329,54 @@ def write_proxy_trust(ws: dict[str, str], pol: dict) -> str:
     return str(path)
 
 
+class PreflightError(Exception):
+    pass
+
+
+RESTART_PROXY = "restart it (Host page → Restart proxy, or sudo systemctl restart agent-sandboxes-proxy)"
+
+
+def needs_new_nono(prof: dict) -> bool:
+    """Whether the profile uses what nono only has from 0.82."""
+    net = prof.get("network", {})
+    return bool(net.get("approval_backends") or any(isinstance(d, dict) for d in net.get("allow_domain", []))
+                or any(r.get("endpoint_policy") or r.get("phantom_format")
+                       for r in net.get("custom_credentials", {}).values()))
+
+
+async def preflight(ws: dict[str, str], prof: dict) -> list[str]:
+    """Why the agent's way out isn't ready ([] if it is): it would start, but
+    its requests would fail in ways that are hard to read. The proxy service's
+    parts can take a few seconds after a change (sync), so this asks twice."""
+    name = ws["WS_NAME"]
+    net = prof.get("network", {})
+    for attempt in range(3):
+        problems = []
+        st = await proxyd({"op": "status"}, timeout=5)
+        if "error" in st:
+            return [f"The proxy service isn't answering, so '{name}' would have no way out: {RESTART_PROXY}."]
+        if st.get("version") != proxyd_source_version():
+            problems.append(f"The proxy service runs older code than this host has: {RESTART_PROXY}.")
+        if net.get("upstream_proxy") and name not in st.get("port_filters", []):
+            problems.append(f"'{name}''s port filter isn't running ({'; '.join(st.get('problems', [])) or 'no reason given'}).")
+        if net.get("approval_backends") and name not in st.get("approvals", []):
+            problems.append(f"'{name}''s approval socket isn't open, so nono would refuse to start "
+                            "(untick Ask me instead of blocking, or restart the proxy service).")
+        if (is_microvm(ws) or container_filtered(name)) and st.get("container_proxies", {}).get(name) != "running":
+            problems.append(f"'{name}''s own nono proxy isn't running yet"
+                            + (f": {'; '.join(p for p in st.get('problems', []) if name in p)}" if st.get("problems") else "."))
+        if not problems or attempt == 2:
+            break
+        await sync_proxies(name)
+        await asyncio.sleep(2)
+    caps = netpolicy.nono_caps()
+    if needs_new_nono(prof) and not caps["rules"]:
+        problems.append(f"This workspace's rules (path rules, Ask me, Deny rules on tokens, GitHub App tokens) need "
+                        f"nono {caps['need']} or later, and this host has {caps['version'] or 'none'}: "
+                        "run bin/update-host.")
+    return problems
+
+
 async def prepare(name: str, aux: bool = False, gateway: bool = False) -> dict:
     """Everything Claude needs before nono starts: agent with its keys,
     ssh config, and the rendered profile (what's now 'applied'). aux: for a
@@ -2337,6 +2388,8 @@ async def prepare(name: str, aux: bool = False, gateway: bool = False) -> dict:
     await sync_agent(name)
     write_ssh_config(name)
     target = aux_profile_path(name) if aux else gateway_profile_path(name) if gateway else profile_path(name)
+    if problems := await preflight(ws, render_profile(ws, load_policy(name))):
+        raise PreflightError(" ".join(problems))
     private_write(target, profile_text(ws))
     pol = load_policy(name)
     if ws_agent(ws) == "hermes":
@@ -2759,6 +2812,12 @@ async def policy_api(ws: dict[str, str], req: Request, w):
         if any(x["level"] == "danger" for x in warnings) and body.get("confirm") is not True:
             return await send_json(w, {"error": "This change widens what the agent can reach: confirm it",
                                        "needsConfirm": True, "warnings": warnings}, 409)
+        new_paths = [x for x in pol["network"]["allow"] if netpolicy.is_url_entry(x) and x not in old["network"]["allow"]]
+        if new_paths and not netpolicy.nono_caps()["rules"]:
+            caps = netpolicy.nono_caps()
+            return await send_json(w, {"error": f"Allowlist entries with paths ({new_paths[0]}) need nono {caps['need']} "
+                                                f"or later (this host has {caps['version'] or 'none'}): "
+                                                "run bin/update-host"}, 400)
         if pol["network"]["ask"] and not old["network"].get("ask") and not netpolicy.nono_caps()["approvals"]:
             caps = netpolicy.nono_caps()
             return await send_json(w, {"error": f"Ask me instead of blocking needs nono {caps['need']} or later "
@@ -5574,7 +5633,11 @@ async def main():
 
 def cli_prepare(name: str, aux: bool = False, gateway: bool = False):
     """bin/claude-in calls this (outside nono) and evals the output."""
-    info = asyncio.run(prepare(name, aux, gateway))
+    try:
+        info = asyncio.run(prepare(name, aux, gateway))
+    except PreflightError as e:
+        print(f"echo {shlex.quote(f'Not starting: {e}')} >&2; exit 1")
+        return
     print(f"WS_PROFILE={shlex.quote(info['profile'])}")
     print(f"WS_MEMORY={shlex.quote(info['memory'])}")
     print(f"WS_PIDS={int(info['pids'])}")

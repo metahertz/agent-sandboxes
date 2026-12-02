@@ -53,7 +53,8 @@ MAX_TAGS = 8
 DOMAIN_RE = re.compile(r"^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$")
 MAX_HEAD = 64 * 1024
 PROXYD_SOURCES = [Path(__file__).resolve(), Path(__file__).resolve().with_name("proxyd.py"),
-                  Path(__file__).resolve().with_name("gbroker.py"), Path(__file__).resolve().with_name("builds.py")]
+                  Path(__file__).resolve().with_name("gbroker.py"), Path(__file__).resolve().with_name("builds.py"),
+                  Path(__file__).resolve().with_name("netpolicy.py")]
 
 DEFAULT_POLICY = {"ssh_keys": [], "tokens": [], "claude_md": False, "vm_browser": False,
                   "builds": False,      # Apple builds: the aio-builds MCP server (ui/builds.py)
