@@ -414,6 +414,7 @@ body.no-hermes .hermes-feature { display: none !important; }
 .tok-rules h3 { margin: 4px 0 8px; }
 .tok-rules .radios label { font-weight: 400; }
 #tok-programs textarea { display: block; width: 100%; box-sizing: border-box; font-family: var(--mono, monospace); }
+#acc-claude-endpoint { max-width: 100%; }
 .matrix.traffic td.acts { white-space: nowrap; text-align: right; }
 .matrix.traffic td.acts .btn { padding: 2px 8px; }
 .matrix.traffic tr.would-deny td:first-child { text-decoration: line-through; text-decoration-color: var(--bad, #c33); }

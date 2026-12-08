@@ -68,7 +68,11 @@ DEFAULT_POLICY = {"ssh_keys": [], "tokens": [], "claude_md": False, "vm_browser"
                   # the allowlist lets through) and model; who may talk to its gateway
                   # on each chat platform (user IDs; Hermes refuses everyone else)
                   "hermes": {"llm": "", "base_url": "", "model": "",
-                             "allowed_users": {"telegram": "", "discord": "", "slack": ""}}}
+                             "allowed_users": {"telegram": "", "discord": "", "slack": ""}},
+                  # Claude workspaces: Claude Code's model endpoint instead of your
+                  # subscription (a pool token's route, or a URL needing no key); the
+                  # model names it asks for. All empty: your Claude subscription.
+                  "claude_model": {"endpoint": "", "base_url": "", "model": "", "fast_model": ""}}
 # Hermes' environment variable for each platform's allowed users
 HERMES_ALLOWED_ENV = {"telegram": "TELEGRAM_ALLOWED_USERS", "discord": "DISCORD_ALLOWED_USERS",
                       "slack": "SLACK_ALLOWED_USERS"}
@@ -131,6 +135,10 @@ def load_policy(name: str) -> dict:
                                                     if k in allowed and isinstance(v, str)}}
     if pol["hermes"]["llm"] not in pol["tokens"]:
         pol["hermes"]["llm"] = ""
+    # A pool token that's gone stays named here: Claude then doesn't start
+    # (preflight) rather than quietly going back to your subscription
+    pol["claude_model"].update({k: v for k, v in (saved.get("claude_model") or {}).items()
+                                if k in pol["claude_model"] and isinstance(v, str)})
     pol["claude_md"] = saved.get("claude_md") is True
     pol["vm_browser"] = saved.get("vm_browser") is True
     pol["builds"] = saved.get("builds") is True
@@ -254,6 +262,23 @@ def token_meta(tid: str) -> dict | None:
         return json.loads((TOKEN_POOL / f"{tid}.json").read_text())
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def claude_endpoint(meta: dict | None) -> tuple[str, str, str] | None:
+    """(upstream, header, format) for a pool token Claude Code can use as its
+    model endpoint, or None: an Anthropic key, OpenRouter (its Anthropic API
+    is /api), or a custom token sent as Authorization: Bearer or x-api-key."""
+    if not meta:
+        return None
+    if meta["service"] == "anthropic":
+        return meta["upstream"], "x-api-key", "{}"
+    if meta["service"] == "openrouter":
+        return "https://openrouter.ai/api", "Authorization", "Bearer {}"
+    if meta["service"] == "custom" and meta.get("inject_mode", "header") == "header" and (
+            (meta["inject_header"].lower(), meta["credential_format"]) in
+            (("authorization", "Bearer {}"), ("x-api-key", "{}"))):
+        return meta["upstream"], meta["inject_header"], meta["credential_format"]
+    return None
 
 
 def egress_port(ws: dict[str, str]) -> int:

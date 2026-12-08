@@ -53,6 +53,7 @@ import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import claude_endpoint  # noqa: E402
 from common import (CONTAINER_PROXY_PORT, CONTAINER_PROXY_SECRETS, DEFAULT_POLICY, DOMAIN_RE,  # noqa: E402
                     EGRESS_PORT_OFFSET, HTTP_BRIDGE, ITEM_RE, MAX_HEAD, MAX_TAGS, NAME_RE, TAG_RE, PROXYD_SOCK, ROOT, RUNTIME,
                     SANDBOX_PORTS, SECRETS, SSH_POOL, TOKEN_POOL, VM_BROWSER_PORT, VM_PROXY_OFFSET,
@@ -833,6 +834,7 @@ async def status_all() -> list[dict]:
                     "gateway": (None if ws_agent(ws) != "hermes" else "unknown" if vm
                                 else gateway_word(gateways.get(n))),
                     "sshKeys": len(pol["ssh_keys"]), "tokens": len(pol["tokens"]),
+                    "model": claude_model_label(ws, pol),
                     "network": pol["network"]["mode"], "builds": pol["builds"],
                     "ask": pol["network"].get("ask", False), "waiting": waiting.get(n, 0),
                     "policyPending": not vm and claude.get(n) == "running" and policy_pending(ws),
@@ -1130,6 +1132,11 @@ TOKEN_SERVICES = {
     # narrowed to the token's repositories and permissions if it has them.
     "github-app": {"label": "GitHub App (short-lived installation tokens)", "upstream": "https://api.github.com",
                    "inject_header": "Authorization", "credential_format": "Bearer {}", "env_var": "GITHUB_TOKEN"},
+    # Only as a workspace's Claude model (Access tab), never ticked: it would
+    # be Claude's own key. AIO_LLM_KEY is the placeholder claude-in's
+    # apiKeyHelper hands Claude Code.
+    "anthropic": {"label": "Anthropic API key (Claude's model, Access tab)", "upstream": "https://api.anthropic.com",
+                  "inject_header": "x-api-key", "credential_format": "{}", "env_var": "AIO_LLM_KEY"},
     "telegram": {"label": "Telegram Bot API", "upstream": "https://api.telegram.org",
                  "inject_mode": "url_path", "path_pattern": "/bot{}/",
                  "inject_header": "", "credential_format": "{}", "env_var": "TELEGRAM_BOT_TOKEN"},
@@ -1174,7 +1181,40 @@ ASC_PRESETS = {
 }
 # Tokens that may carry method/path rules: nono enforces them on its routes,
 # the proxy service on the tokens it swaps itself (Discord, Slack)
-NO_RULES = ("plain", "google")
+NO_RULES = ("plain", "google", "anthropic")
+# Access tab -> Claude's model: Claude Code talks to another Anthropic-API
+# endpoint through nono's route "anthropic" (nono sets ANTHROPIC_BASE_URL to
+# it, after the route's name). Claude Code's apiKeyHelper (bin/claude-in)
+# sends the placeholder AIO_LLM_KEY as both x-api-key and Bearer; nono checks
+# it in the route's header, drops both and adds the real key.
+CLAUDE_ROUTE, CLAUDE_KEY_VAR = "anthropic", "AIO_LLM_KEY"
+MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@+\[\]-]{1,200}$")
+
+
+def claude_model_on(ws: dict[str, str], pol: dict) -> bool:
+    """Whether this workspace's Claude uses another endpoint than your subscription."""
+    cm = pol["claude_model"]
+    return ws_agent(ws) == "claude" and bool(cm["endpoint"] or cm["base_url"])
+
+
+def claude_model_label(ws: dict[str, str], pol: dict) -> str | None:
+    """The header's "model: …" (None: your subscription)."""
+    if not claude_model_on(ws, pol):
+        return None
+    cm = pol["claude_model"]
+    where = cm["endpoint"] or urllib.parse.urlsplit(cm["base_url"]).netloc
+    return f"{where} · {cm['model']}" if cm["model"] else where
+
+
+def claude_model_env(pol: dict) -> dict[str, str]:
+    """The model names Claude Code asks the endpoint for."""
+    cm, env = pol["claude_model"], {}
+    if cm["model"]:
+        env.update({"ANTHROPIC_MODEL": cm["model"], "ANTHROPIC_DEFAULT_OPUS_MODEL": cm["model"],
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": cm["model"]})
+    if fast := cm["fast_model"] or cm["model"]:
+        env.update({"ANTHROPIC_DEFAULT_HAIKU_MODEL": fast, "ANTHROPIC_SMALL_FAST_MODEL": fast})
+    return env
 
 
 def check_asc_key(pem: str) -> str:
@@ -1423,6 +1463,35 @@ def validate_policy(body: dict) -> dict:
             raise ValueError(f"Hermes {platform} users: user IDs separated by commas (no * : list each one)")
         allowed[platform] = ",".join(ids)
     pol["hermes"] = {"llm": llm, "base_url": "" if llm else base_url, "model": model, "allowed_users": allowed}
+    for t in pol["tokens"]:
+        if token_meta(t)["service"] == "anthropic":
+            raise ValueError(f"'{t}' is an Anthropic API key: pick it under Claude's model instead of ticking it "
+                             "(as a token it would take over Claude's own key)")
+    cm = body.get("claude_model", {}) or {}
+    endpoint = str(cm.get("endpoint", "") or "")
+    if endpoint and not claude_endpoint(token_meta(endpoint)):
+        raise ValueError("Claude's model: pick an Anthropic API key, an OpenRouter key, or a custom token sent as "
+                         "Authorization: Bearer {} or x-api-key {} (an endpoint speaking Anthropic's Messages API)")
+    cbase = "" if endpoint else str(cm.get("base_url", "") or "").strip().rstrip("/")
+    if cbase:
+        u = urllib.parse.urlsplit(cbase)
+        if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password or u.query \
+                or u.fragment or any(c in cbase for c in " \"'$\\`"):
+            raise ValueError("Claude's model URL: an http(s):// URL of an Anthropic-compatible API (without "
+                             "/v1/messages), e.g. http://192.168.1.20:4000")
+        try:
+            u.port
+            parse_net_entry(u.hostname, "", False)
+        except ValueError:
+            raise ValueError("Claude's model URL: a host name or an IP address on your network (not 127.0.0.1: "
+                             "for a server on this host, its LAN address)") from None
+    names = {}
+    for k, what in (("model", "Model"), ("fast_model", "Fast model")):
+        v = str(cm.get(k, "") or "").strip()
+        if v and not MODEL_RE.match(v):
+            raise ValueError(f"Claude's model: {what}: a model name as the endpoint knows it, e.g. claude-sonnet-4-5")
+        names[k] = v
+    pol["claude_model"] = {"endpoint": endpoint, "base_url": cbase, **names}
     return pol
 
 
@@ -1454,7 +1523,9 @@ async def pool_listing() -> dict:
                            "sent_as": sent_as(meta), "settings": {k: meta[k] for k in TOKEN_SETTINGS if k in meta},
                            **({"detail": gbroker.grant_summary(meta), "account": meta.get("account")}
                               if meta["service"] == "google" else {}),
-                           "workspaces": [n for n, pol in policies.items() if tid in pol["tokens"]]})
+                           "workspaces": [n for n, pol in policies.items() if tid in pol["tokens"]],
+                           "claudeModel": claude_endpoint(meta) is not None,
+                           "modelFor": [n for n, pol in policies.items() if pol["claude_model"]["endpoint"] == tid]})
     signing = [{**{k: v for k, v in m.items() if k != "profiles"},
                 "profiles": [{k: v for k, v in x.items() if k not in ("entitlements", "certs")} for x in m["profiles"]],
                 "workspaces": [n for n, pol in policies.items() if m["id"] in pol["signing"]]}
@@ -1681,6 +1752,8 @@ def token_from_body(tid: str, body: dict, secret: str) -> tuple[dict, str]:
     """A token's metadata from the add / edit form, checked; and its value as stored."""
     meta, secret = token_settings(tid, body, secret)
     if programs := netpolicy.clean_programs(body.get("programs")):
+        if meta["service"] == "anthropic":
+            raise ValueError("Only these programs: not for an Anthropic API key (only Claude Code uses it)")
         if meta["service"] == "plain" or substituted(meta):
             raise ValueError("Only these programs: not for this kind of token (" + (
                 "the agent has its value" if meta["service"] == "plain"
@@ -1865,6 +1938,10 @@ POLICY_KEY = {"ssh": "ssh_keys", "token": "tokens", "signing": "signing"}
 
 async def remove_pool_item(kind: str, iid: str):
     key = POLICY_KEY[kind]
+    if kind == "token" and (users := [ws["WS_NAME"] for ws in all_ws()
+                                      if load_policy(ws["WS_NAME"])["claude_model"]["endpoint"] == iid]):
+        raise ValueError(f"'{iid}' is Claude's model for {', '.join(users)}: pick another there first "
+                         "(Access → Claude's model)")
     for ws in all_ws():
         pol = load_policy(ws["WS_NAME"])
         if iid in pol[key]:
@@ -2252,6 +2329,24 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
                                "credential_key": f"file://{builds.ensure_mcp_key(name)}",
                                "inject_header": "X-AIO-Build", "credential_format": "{}",
                                "env_var": "AIO_BUILD_KEY"}
+    cm, claude_env = pol["claude_model"], {}
+    if claude_model_on(ws, pol):
+        if ep := claude_endpoint(token_meta(cm["endpoint"])) if cm["endpoint"] else None:
+            # nono sets ANTHROPIC_BASE_URL (after the route's name) and the placeholder
+            _, header, fmt = ep
+            # Always through the proxy service's bridge (proxyd.bridge_llm): it
+            # drops the placeholder from the auth header nono leaves alone
+            creds[CLAUDE_ROUTE] = {"upstream": f"http://{HTTP_BRIDGE[0]}:{HTTP_BRIDGE[1]}/~llm/{cm['endpoint']}",
+                                   "credential_key": f"file://{TOKEN_POOL / cm['endpoint']}",
+                                   "inject_header": header, "credential_format": fmt, "env_var": CLAUDE_KEY_VAR}
+        elif cm["base_url"]:
+            # No key: Claude calls it directly, through the allowlist
+            claude_env = {"ANTHROPIC_BASE_URL": cm["base_url"], CLAUDE_KEY_VAR: "none"}
+            if mode != "open":
+                host = urllib.parse.urlsplit(cm["base_url"]).hostname
+                if host not in (have := net.get("allow_domain", [])):
+                    net["allow_domain"] = have + [host]
+        claude_env.update(claude_model_env(pol))
     if creds:
         net["credentials"] = sorted(creds)
         net["custom_credentials"] = creds
@@ -2286,6 +2381,7 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
                     "OTEL_RESOURCE_ATTRIBUTES": f"workspace={name}",
                     "OTEL_METRIC_EXPORT_INTERVAL": "30000"})
     env.update(subst_env)
+    env.update(claude_env)
     fs = {"unix_socket": [str(agent_sock(name))], "read": [str(LIBEXEC)], "allow": [str(st)]}
     if subst_env:
         fs["read"].append(str(proxy_trust_path(name)))     # bin/claude-in: SSL_CERT_FILE
@@ -2406,6 +2502,11 @@ async def preflight(ws: dict[str, str], prof: dict) -> list[str]:
             break
         await sync_proxies(name)
         await asyncio.sleep(2)
+    pol = load_policy(name)
+    cm = pol["claude_model"]
+    if ws_agent(ws) == "claude" and cm["endpoint"] and not claude_endpoint(token_meta(cm["endpoint"])):
+        problems.append(f"Claude's model endpoint '{cm['endpoint']}' is no longer in Keys & tokens (or can't be one): "
+                        "pick another under Access → Claude's model, or Your Claude subscription.")
     caps = netpolicy.nono_caps()
     if net.get("process_policy") and not caps["processes"]:
         problems.append("This workspace has tokens limited to some programs, which needs a nono with process "
@@ -2449,7 +2550,8 @@ async def prepare(name: str, aux: bool = False, gateway: bool = False) -> dict:
             except (OSError, ValueError) as e:
                 print(f"CLAUDE.md not updated: {e}", file=sys.stderr)
         prompt = session_prompt(ws, pol)
-    return {"profile": str(target), "prompt": prompt, "agent": ws_agent(ws), "trust": trust, **pol["limits"]}
+    return {"profile": str(target), "prompt": prompt, "agent": ws_agent(ws), "trust": trust,
+            "llm": claude_model_on(ws, pol), "vm_llm_env": vm_claude_env(ws, pol), **pol["limits"]}
 
 
 # ---- sandbox notes for Claude: CLAUDE.md block (opt-in per workspace) and,
@@ -5379,6 +5481,20 @@ def vm_proxy_env_text(ws: dict[str, str], pol: dict) -> str:
     return "".join(f"{k}={v}\n" for k, v in env.items())
 
 
+def vm_claude_env(ws: dict[str, str], pol: dict) -> dict[str, str]:
+    """A VM's Claude: its model endpoint, through the VM's proxy (whose profile
+    has the same "anthropic" route, and takes its password as the placeholder)."""
+    if not (is_microvm(ws) and claude_model_on(ws, pol)):
+        return {}
+    cm = pol["claude_model"]
+    if cm["endpoint"]:
+        env = {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{VM_RELAY_PORT}/{CLAUDE_ROUTE}",
+               CLAUDE_KEY_VAR: container_password(ws["WS_NAME"])}
+    else:
+        env = {"ANTHROPIC_BASE_URL": cm["base_url"], CLAUDE_KEY_VAR: "none"}
+    return {**env, **claude_model_env(pol)}
+
+
 def aio_image() -> str:
     """The AIO Sandbox image compose.workspace.yaml pins."""
     m = re.search(r"^\s*image:\s*(\S+)", COMPOSE_FILE.read_text(), re.M)
@@ -5696,6 +5812,10 @@ def cli_prepare(name: str, aux: bool = False, gateway: bool = False):
     print(f"WS_PROMPT={shlex.quote(info['prompt'])}")
     print(f"WS_HERMES_BIN={shlex.quote(str(HERMES_BIN))}")
     print(f"WS_TRUST={shlex.quote(info['trust'])}")
+    # Claude's model endpoint: bin/claude-in adds the apiKeyHelper; a VM's
+    # Claude gets the variables on its command line (proxy.env is read at boot)
+    print(f"WS_LLM={1 if info['llm'] else ''}")
+    print(f"WS_LLM_ENV={shlex.quote(' '.join(f'{k}={v}' for k, v in info['vm_llm_env'].items()))}")
     ws = load_ws(name)
     if gateway and ws and ws_agent(ws) == "hermes":
         # A VM's gateway: who may talk to it now (the VM's proxy.env is only read at boot)

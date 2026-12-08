@@ -450,6 +450,9 @@ function renderDetail() {
   if (!w.builds && state.tab === "builds") selectTab("claude");
   setPill($("#d-claude"), agent, w.claude, CLAUDE_TONE[w.claude]);
   $("#d-pending").hidden = !w.policyPending;
+  $("#d-model").hidden = !w.model;
+  $("#d-model").textContent = w.model ? `model: ${w.model}` : "";
+  $("#d-model").title = w.model ? "Claude uses this endpoint instead of your subscription (Access → Claude's model)" : "";
   // Hermes' gateway (a VM's state comes from GET .../gateway: an ssh round trip)
   const gw = w.gateway === "unknown" ? gatewayState[w.name] : w.gateway;
   $("#d-gateway").hidden = w.agent !== "hermes" || !!w.archived || !!w.hermesOff;
@@ -1615,7 +1618,7 @@ async function loadAccess() {
     if (!pool.ssh.length) ssh.append(el("p", { className: "muted", textContent: "No SSH keys in the pool yet — add one under Keys & tokens." }));
     poolTokenIds = pool.tokens.map((t) => t.id);
     const tok = $("#acc-tokens");
-    tok.replaceChildren(...pool.tokens.map((t) =>
+    tok.replaceChildren(...pool.tokens.filter((t) => t.service !== "anthropic").map((t) =>
       checkItem("token", t.id, policy.tokens.includes(t.id), t.id, `${t.label} → $${t.env_var}`)));
     if (!pool.tokens.length) tok.append(el("p", { className: "muted", textContent: "No API tokens in the pool yet — add one under Keys & tokens." }));
     const sig = $("#acc-signing");
@@ -1640,6 +1643,20 @@ async function loadAccess() {
     form.elements.browser_memory.value = policy.limits.browser_memory || "";
     form.elements.browser_cpus.value = policy.limits.browser_cpus || "";
     form.elements.claude_md.checked = policy.claude_md;
+    const ce = $("#acc-claude-endpoint"), cm = policy.claude_model || {};
+    const known = pool.tokens.filter((t) => t.claudeModel);
+    ce.replaceChildren(
+      el("option", { value: "", textContent: "Your Claude subscription (default)" }),
+      ...known.map((t) => el("option", { value: t.id,
+        textContent: `${t.id} (${t.service === "anthropic" ? "Anthropic API key" : t.label})` })),
+      ...(cm.endpoint && !known.some((t) => t.id === cm.endpoint)
+        ? [el("option", { value: cm.endpoint, textContent: `${cm.endpoint} (no longer in the pool)` })] : []),
+      el("option", { value: CLAUDE_KEYLESS, textContent: "A server that needs no key" }));
+    ce.value = cm.endpoint || (cm.base_url ? CLAUDE_KEYLESS : "");
+    form.elements.claude_base_url.value = cm.base_url || "";
+    form.elements.claude_model.value = cm.model || "";
+    form.elements.claude_fast_model.value = cm.fast_model || "";
+    claudeEndpointChanged();
     const llm = $("#acc-hermes-llm");
     const llmTokens = pool.tokens.filter((t) => LLM_SERVICES.includes(t.service));
     llm.replaceChildren(
@@ -1720,6 +1737,7 @@ async function saveAccess(restart) {
     claude_md: form.elements.claude_md.checked,
     vm_browser: form.elements.vm_browser.checked,
     builds: form.elements.builds.checked,
+    claude_model: claudeModelBody(form),
     hermes: { llm, model: form.elements.hermes_model.value.trim(),
       base_url: form.elements.hermes_base_url.value.trim(),
       allowed_users: Object.fromEntries(["telegram", "discord", "slack"].map((p) =>
@@ -1824,6 +1842,20 @@ async function loadBlocked(name) {
       acts);
   }));
 }
+// Access → Claude's model: your subscription, a pool key, or a keyless server
+const CLAUDE_KEYLESS = "+url";
+function claudeEndpointChanged() {
+  const v = $("#acc-claude-endpoint").value;
+  $("#acc-claude-url").hidden = v !== CLAUDE_KEYLESS;
+  $("#acc-claude-models").hidden = v === "";
+}
+function claudeModelBody(form) {
+  const v = form.elements.claude_endpoint.value;
+  if (!v) return { endpoint: "", base_url: "", model: "", fast_model: "" };
+  return { endpoint: v === CLAUDE_KEYLESS ? "" : v, base_url: v === CLAUDE_KEYLESS ? form.elements.claude_base_url.value.trim() : "",
+    model: form.elements.claude_model.value.trim(), fast_model: form.elements.claude_fast_model.value.trim() };
+}
+$("#acc-claude-endpoint").addEventListener("change", claudeEndpointChanged);
 // Pool token services Hermes can use as its model provider
 const LLM_SERVICES = ["openrouter", "openai", "custom"];
 const NEW_LLM = "+new";
@@ -1863,6 +1895,9 @@ function renderMatrix(table, kind, items, describe) {
     ...wss.map((n) => el("th", { className: "ws-col", textContent: n, title: n })), el("th"));
   const rows = items.map((it) => {
     const tds = wss.map((n) => {
+      if (kind === "tokens" && it.service === "anthropic")      // chosen per workspace, not ticked
+        return el("td", { className: "ws-col" }, el("input", { type: "checkbox", checked: it.modelFor.includes(n), disabled: true,
+          title: `Claude's model in ${n}: set under that workspace's Access → Claude's model` }));
       const cb = el("input", { type: "checkbox", checked: it.workspaces.includes(n), title: `${it.id} → ${n}` });
       cb.addEventListener("change", async () => {
         const want = wss.filter((x, i) => $$("input[type=checkbox]", cb.closest("tr"))[i].checked);
@@ -2150,10 +2185,10 @@ function tokModeChanged() {
 $("#tok-mode").addEventListener("change", tokModeChanged);
 
 // ---- a token's method/path rules (ui/netpolicy.py), with what they'd do to its recent requests
-const NO_RULES_UI = new Set(["plain", "google", "appstoreconnect"]);   // App Store Connect: its Access preset
+const NO_RULES_UI = new Set(["plain", "google", "appstoreconnect", "anthropic"]);   // App Store Connect: its Access preset
 const SUBST = new Set(["discord", "slack-bot", "slack-app"]);           // checked by the proxy service, not nono
 let rulesTimer = null, rulesSeq = 0;
-const NO_PROGRAMS_UI = new Set(["plain", ...SUBST]);    // no nono route to limit
+const NO_PROGRAMS_UI = new Set(["plain", "anthropic", ...SUBST]);    // no nono route to limit
 
 // ---- "Only these programs": nono's process rules on the token's route
 function tokProgramsChanged() {

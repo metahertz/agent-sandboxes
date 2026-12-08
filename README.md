@@ -327,6 +327,31 @@ recreates a running container.
 
   Otherwise the start is refused, with what to do, instead of an agent whose requests
   fail in ways that are hard to read.
+- **Claude's model** (*Access* tab, Claude workspaces): switch a workspace's Claude Code
+  from your Claude subscription to another endpoint that speaks Anthropic's Messages API,
+  and back, at any time; it applies when Claude next starts (*Save and restart*), and the
+  workspace header shows `model: <endpoint> · <model>` while it's on.
+  - **Endpoints:** a pool key: an *Anthropic API key* (a new token kind, only usable here,
+    never ticked, since as a token it would replace Claude's own key), an OpenRouter key
+    (`https://openrouter.ai/api`), or a custom token sent as `Authorization: Bearer {}` or
+    `x-api-key {}` whose URL is the API's base (Claude adds `/v1/messages`: a LiteLLM
+    proxy, a company gateway, vLLM or Ollama's Anthropic API). Or *a server that needs no
+    key*, by URL (its host is added to the allowlist; not `127.0.0.1`: use the host's LAN
+    address). *Model* and *Fast model* set `ANTHROPIC_MODEL` and the default
+    Opus/Sonnet/Haiku names; empty keeps Claude Code's names.
+  - **How:** the profile gets a nono route named `anthropic`, so nono sets
+    `ANTHROPIC_BASE_URL` to it, and the placeholder `AIO_LLM_KEY`. `bin/claude-in` adds
+    `apiKeyHelper: printenv AIO_LLM_KEY` to Claude's settings: Claude Code uses it ahead
+    of your subscription's login, which never goes to the endpoint, and doesn't ask to
+    approve a key each session. The route goes through the proxy service's bridge
+    (`127.0.0.2:7100/~llm/<token>`): the helper's value goes out as both `x-api-key` and
+    `Authorization`, nono 0.82 replaces only the endpoint's header, and the bridge drops
+    the other. A VM's Claude gets the variables on its command line, via its proxy.
+  - **Fails closed:** if the chosen key is gone from the pool, Claude doesn't start (no
+    quiet fallback to your subscription); a key in use can't be deleted. Hermes workspaces
+    have their own *Hermes model* card.
+  - **Caveat:** only the model requests move. Claude Code's other calls (its updates and
+    the like) still go to Anthropic's hosts if the network mode allows them.
 - **Listen ports** (*Access* tab): ports Claude's own servers (a dev server, a test
   instance of this app) may listen on, as nono's `listen_port`, and connect to on
   localhost (`open_port`). Single ports or ranges, 1024–65535, at most 100. nono can't

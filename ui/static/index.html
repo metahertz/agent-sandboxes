@@ -106,6 +106,7 @@
           <span class="pill" id="d-container"></span>
           <span class="pill" id="d-claude"></span>
           <span class="pill ok" id="d-guests" hidden></span>
+          <span class="pill" id="d-model" hidden></span>
           <span class="pill" id="d-gateway" hidden></span>
           <span class="pill warn" id="d-pending" hidden title="Access settings changed since the agent started">restart <span class="agent-name">Claude</span> to apply access changes</span>
         </div>
@@ -273,6 +274,19 @@
             <p class="hint">“Same as Claude” puts the container on a network with no route out; its browser and shell tools use the proxy, and the rest (DNS, raw TCP) can't connect. Allowlist changes apply to the container at once; switching this, or changing its tokens, recreates the container (its browser session restarts). VS Code extensions need <code>open-vsx.org</code> allowed.</p>
             </div>
             <p class="hint vm-only">This VM has no network interface: everything in it (Claude, apt, Docker, git over ssh) goes through its proxy on the host, with this allowlist, which applies at once. <code>claude.ai</code> and <code>downloads.claude.ai</code> are always allowed, for installing Claude Code in the VM. Token changes apply when the VM restarts.</p>
+          </section>
+          <section class="card claude-only">
+            <h2>Claude's model</h2>
+            <p class="hint">Where Claude Code sends its requests: your Claude subscription, or another endpoint that speaks Anthropic's Messages API (an Anthropic API key, OpenRouter, a LiteLLM or other gateway, a model server on your network). With a key, the key stays in the pool (Keys &amp; tokens): Claude gets a placeholder and the proxy adds the real key on the way (a custom token qualifies when it's sent as <code>Authorization: Bearer {}</code> or <code>x-api-key {}</code>, with the URL Claude adds <code>/v1/messages</code> to). Your subscription's login never goes to another endpoint. Switch any time: it applies when Claude next starts (Save and restart).</p>
+            <div class="two">
+              <label>Endpoint <select name="claude_endpoint" id="acc-claude-endpoint"></select></label>
+              <label id="acc-claude-url" hidden>Server URL <span class="muted">(no key; Claude adds <code>/v1/messages</code>)</span>
+                <input name="claude_base_url" placeholder="http://192.168.1.20:4000" autocomplete="off" spellcheck="false"></label>
+            </div>
+            <div class="two" id="acc-claude-models" hidden>
+              <label>Model <span class="muted">(empty: Claude Code's default names)</span> <input name="claude_model" placeholder="e.g. claude-sonnet-4-5 or qwen3-coder" autocomplete="off" spellcheck="false"></label>
+              <label>Fast model <span class="muted">(background tasks; empty: the same)</span> <input name="claude_fast_model" placeholder="e.g. claude-haiku-4-5" autocomplete="off" spellcheck="false"></label>
+            </div>
           </section>
           <section class="card">
             <h2>Apple builds</h2>

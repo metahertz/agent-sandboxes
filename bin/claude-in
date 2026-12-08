@@ -26,6 +26,14 @@ ROOT="${AIO_ROOT:-$HOME/agent-sandboxes}"
 # settings, not replacing them. A sandbox that can't open /dev/tty just stays quiet.
 BELL="printf '\\\\a' 2>/dev/null >/dev/tty || true"   # \\\\ is \\ in JSON, \ in the shell
 HOOKS='{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"'"$BELL"'"}]}],"Notification":[{"hooks":[{"type":"command","command":"'"$BELL"'"}]}]}}'
+# Access → Claude's model (WS_LLM, from prepare): Claude Code asks this helper
+# for its key, so it uses the workspace's endpoint (ANTHROPIC_BASE_URL) instead
+# of your subscription, with a placeholder nono swaps for the real key. It
+# sends the value as x-api-key and as Bearer, and doesn't ask to approve it.
+llm_settings() {
+  [[ -n ${WS_LLM:-} ]] && HOOKS="${HOOKS%\}},\"apiKeyHelper\":\"printenv AIO_LLM_KEY\"}"
+  return 0
+}
 WS_ROOT="${AIO_WORKSPACES:-$ROOT/workspaces}"
 name="${1:?usage: claude-in [--shell | --exec | --gateway] <workspace> [agent args... | command]}"; shift
 env_file="$WS_ROOT/$name.env"
@@ -49,6 +57,7 @@ if [[ "${WS_KIND:-}" == microvm ]]; then
   # The agent runs in the workspace's VM (bin/microvm), not under nono here:
   # in /project (the shared folder), over vsock ssh, with the agent forwarded.
   eval "$(python3 -I "$ROOT/ui/server.py" prepare "$name" "${prep[@]}")"    # agent keys, WS_PROMPT
+  llm_settings
   if [[ $("$ROOT/bin/microvm" status "$name") != active ]]; then
     echo "The VM for '$name' isn't running — start it from the web UI (or bin/microvm start $name)." >&2
     exit 1
@@ -62,10 +71,17 @@ if [[ "${WS_KIND:-}" == microvm ]]; then
   # A gateway's allowed users (the Access tab's and chat shares'), as of now:
   # on its command line, since the VM reads its proxy.env only at boot
   [[ ${WS_GATEWAY_ENV:-} =~ ^[A-Za-z0-9_=,.@\ -]*$ ]] || { echo "Bad WS_GATEWAY_ENV" >&2; exit 1; }
+  # Claude's model endpoint, as of now (proxy.env is only read at boot)
+  llm_env=""
+  if [[ -n ${WS_LLM_ENV:-} ]]; then
+    read -ra llm_vars <<< "$WS_LLM_ENV"
+    for v in "${llm_vars[@]}"; do [[ $v =~ ^[A-Z_]+= ]] || { echo "Bad WS_LLM_ENV" >&2; exit 1; }; done
+    llm_env="env$(printf ' %q' "${llm_vars[@]}") "
+  fi
   prompt_env=""
   [[ -n $WS_PROMPT ]] && prompt_env="HERMES_EPHEMERAL_SYSTEM_PROMPT=$(printf '%q' "$WS_PROMPT") "
   case $mode/$agent in
-    agent/claude) remote="cd /project && exec aio-claude --settings $(printf '%q' "$HOOKS")${WS_PROMPT:+ --append-system-prompt $(printf '%q' "$WS_PROMPT")}$(printf ' %q' "$@")"
+    agent/claude) remote="cd /project && exec ${llm_env}aio-claude --settings $(printf '%q' "$HOOKS")${WS_PROMPT:+ --append-system-prompt $(printf '%q' "$WS_PROMPT")}$(printf ' %q' "$@")"
                   tty=(-t) ;;
     # aio-hermes comes on the config disk (mounted noexec), so VMs made
     # before Hermes support have it too
@@ -91,6 +107,7 @@ fi
 # sets WS_PROFILE, WS_MEMORY, WS_PIDS, WS_CPUS, WS_PROMPT (how to use its API
 # tokens), WS_HERMES_BIN and WS_TRUST; for Hermes, writes its managed settings.
 eval "$(python3 -I "$ROOT/ui/server.py" prepare "$name" "${prep[@]}")"
+llm_settings
 if [[ $agent == hermes && ! -x $WS_HERMES_BIN ]]; then
   echo "Hermes isn't installed on this host: run bin/install-hermes (the Host page's shell will do)." >&2
   exit 1

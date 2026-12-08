@@ -53,6 +53,7 @@ from common import (CONTAINER_PROXY_PORT, HTTP_BRIDGE, MAX_HEAD, NAME_RE, NONO_L
                     vm_browser, vm_cid, vm_proxy_port, wants_ws_proxy)
 from common import CONTAINER_PROXY_SECRETS, substitution_tokens, substitutions  # noqa: E402
 from common import APPROVALS, APPROVAL_TIMEOUT, ROOT, approval_sock  # noqa: E402
+from common import claude_endpoint  # noqa: E402
 import netpolicy  # noqa: E402
 import gbroker  # noqa: E402
 import builds  # noqa: E402
@@ -663,13 +664,79 @@ async def bridge_builds(reader, w, m, lines: list[str]):
         up_w.close()
 
 
-async def handle_bridge(reader, w):
+async def bridge_forward(reader, w, method: str, path: str, target, tls: bool, lines: list[str],
+                         headers: dict[str, str], drop: frozenset = frozenset()):
+    """Send the request on to target (one request, Connection: close), without
+    hop-by-hop headers and those in drop; relay the response."""
     up_w = None
+    try:
+        out = [f"{method} {path} HTTP/1.1", f"Host: {target.netloc}"]
+        for line in lines[1:]:
+            if line.partition(":")[0].strip().lower() not in HOP_HEADERS | drop:
+                out.append(line)
+        out.append("Connection: close")
+        try:
+            up_r, up_w = await egress_connect(target.hostname, target.port or (443 if tls else 80), tls=tls)
+        except OSError as e:
+            w.write(f"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\nX-Bridge-Error: {e}\r\n\r\n"
+                    .encode("latin-1", "replace"))
+            return
+        if headers.get("expect", "").lower() == "100-continue":
+            w.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+        up_w.write(("\r\n".join(out) + "\r\n\r\n").encode("latin-1"))
+        await copy_body(reader, up_w, headers)
+        while True:     # skip interim 1xx responses, then rewrite the final head
+            resp = await asyncio.wait_for(up_r.readuntil(b"\r\n\r\n"), 300)
+            if not re.match(rb"HTTP/1\.[01] 1\d\d", resp):
+                break
+        rlines = resp[:-4].decode("latin-1").split("\r\n")
+        rheaders = {k.strip().lower(): v.strip() for k, _, v in (x.partition(":") for x in rlines[1:])}
+        rlines = [rlines[0]] + [x for x in rlines[1:] if x.partition(":")[0].strip().lower()
+                                not in ("connection", "keep-alive")] + ["Connection: close"]
+        w.write(("\r\n".join(rlines) + "\r\n\r\n").encode("latin-1"))
+        status = int(rlines[0].split()[1])
+        if method == "HEAD" or status in (204, 304):
+            pass
+        elif "content-length" in rheaders or "chunked" in rheaders.get("transfer-encoding", "").lower():
+            await copy_body(up_r, w, rheaders)    # even if the server ignores Connection: close
+        else:
+            while data := await up_r.read(65536):
+                w.write(data)
+                await w.drain()
+        await w.drain()
+    finally:
+        if up_w:
+            up_w.close()
+
+
+async def bridge_llm(reader, w, m, lines: list[str]):
+    """A workspace's Claude model endpoint (server.py: render_profile, route
+    "anthropic"). nono added the real key in the endpoint's header; Claude Code's
+    apiKeyHelper sent the placeholder in both x-api-key and Authorization, and
+    nono 0.82 removes only the header it fills, so the other goes here."""
+    ep = claude_endpoint(token_meta(m[2]))
+    if not ep:
+        w.write(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        return
+    upstream, header, _ = ep
+    target = urllib.parse.urlsplit(upstream)
+    headers = {}
+    for line in lines[1:]:
+        k, _, v = line.partition(":")
+        headers[k.strip().lower()] = v.strip()
+    other = {"authorization", "x-api-key"} - {header.lower()}
+    await bridge_forward(reader, w, m[1], target.path.rstrip("/") + (m[3] or "/"), target,
+                         target.scheme == "https", lines, headers, frozenset(other))
+
+
+async def handle_bridge(reader, w):
     try:
         head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 30)
         lines = head[:-4].decode("latin-1").split("\r\n")
         if mb := re.match(r"^([A-Z]+) /~build(/[^ ]*)? HTTP/1\.[01]$", lines[0]):
             return await bridge_builds(reader, w, mb, lines)
+        if ml := re.match(r"^([A-Z]+) /~llm/([a-z0-9][a-z0-9-]{0,39})(/[^ ]*)? HTTP/1\.[01]$", lines[0]):
+            return await bridge_llm(reader, w, ml, lines)
         m = re.match(r"^([A-Z]+) /([a-z0-9][a-z0-9-]{0,39})(/[^ ]*)? HTTP/1\.[01]$", lines[0])
         meta = token_meta(m[2]) if m else None
         broker = bool(meta and meta.get("service") == "google" and meta.get("broker"))
@@ -701,46 +768,11 @@ async def handle_bridge(reader, w):
                 return
             gbroker.audit({**log, "decision": "allow"}, BROKER_LOG)
             path = decision[1]
-        out = [f"{m[1]} {path} HTTP/1.1", f"Host: {target.netloc}"]
-        for line in lines[1:]:
-            if line.partition(":")[0].strip().lower() not in HOP_HEADERS:
-                out.append(line)
-        out.append("Connection: close")
-        try:
-            up_r, up_w = await egress_connect(target.hostname, target.port or (443 if broker else 80), tls=broker)
-        except OSError as e:
-            w.write(f"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\nX-Bridge-Error: {e}\r\n\r\n"
-                    .encode("latin-1", "replace"))
-            return
-        if headers.get("expect", "").lower() == "100-continue":
-            w.write(b"HTTP/1.1 100 Continue\r\n\r\n")
-        up_w.write(("\r\n".join(out) + "\r\n\r\n").encode("latin-1"))
-        await copy_body(reader, up_w, headers)
-        while True:     # skip interim 1xx responses, then rewrite the final head
-            resp = await asyncio.wait_for(up_r.readuntil(b"\r\n\r\n"), 300)
-            if not re.match(rb"HTTP/1\.[01] 1\d\d", resp):
-                break
-        rlines = resp[:-4].decode("latin-1").split("\r\n")
-        rheaders = {k.strip().lower(): v.strip() for k, _, v in (x.partition(":") for x in rlines[1:])}
-        rlines = [rlines[0]] + [x for x in rlines[1:] if x.partition(":")[0].strip().lower()
-                                not in ("connection", "keep-alive")] + ["Connection: close"]
-        w.write(("\r\n".join(rlines) + "\r\n\r\n").encode("latin-1"))
-        status = int(rlines[0].split()[1])
-        if m[1] == "HEAD" or status in (204, 304):
-            pass
-        elif "content-length" in rheaders or "chunked" in rheaders.get("transfer-encoding", "").lower():
-            await copy_body(up_r, w, rheaders)    # even if the server ignores Connection: close
-        else:
-            while data := await up_r.read(65536):
-                w.write(data)
-                await w.drain()
-        await w.drain()
+        await bridge_forward(reader, w, m[1], path, target, broker, lines, headers)
     except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError,
             ssl.SSLError):
         pass
     finally:
-        if up_w:
-            up_w.close()
         w.close()
 
 
