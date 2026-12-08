@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Build nono from source: nono.lock's tag plus this repo's patches
+# (nono/patches/*.patch, applied in order), in Docker with a pinned Rust
+# image, so the host needs no toolchain. For features not in a release yet:
+# process rules (docs/process-rules.md).
+#
+#   bin/build-nono            build; prints the binary's path
+#   bin/build-nono --install  ... and install it as /usr/local/bin/nono, ahead
+#                             of the release's /usr/bin/nono on PATH (agents
+#                             pick it up when they next start; the proxy
+#                             service when restarted)
+#   bin/build-nono --quick    a faster, larger build (no LTO), for trying a change
+#   bin/build-nono --remove   go back to the release: remove /usr/local/bin/nono
+#
+# The work tree, cargo cache and build output live in
+# ~/.cache/agent-sandboxes/nono-build (NONO_BUILD_DIR); a release build takes
+# half an hour or more on two cores, later ones far less.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=../nono.lock
+source "$ROOT/nono.lock"
+work=${NONO_BUILD_DIR:-$HOME/.cache/agent-sandboxes/nono-build}
+dest=/usr/local/bin/nono
+install=0 quick=0
+for a in "$@"; do
+  case $a in
+    --install) install=1 ;;
+    --quick) quick=1 ;;
+    --remove)
+      if [[ -e $dest ]]; then sudo rm -f "$dest" "$dest.built"; echo "removed $dest"; fi
+      hash -r; nono --version; exit 0 ;;
+    *) echo "usage: build-nono [--install] [--quick] | --remove" >&2; exit 2 ;;
+  esac
+done
+command -v docker >/dev/null || { echo "build-nono needs Docker" >&2; exit 1; }
+mkdir -p "$work"/{cargo,target}
+
+src=$work/src
+if [[ ! -d $src/.git ]]; then
+  git clone -q --depth 1 --branch "$NONO_TAG" https://github.com/nolabs-ai/nono "$src"
+fi
+git -C "$src" fetch -q --depth 1 origin tag "$NONO_TAG"
+git -C "$src" checkout -q -f "$NONO_TAG"
+git -C "$src" clean -qfdx -e target
+patches=("$ROOT"/nono/patches/*.patch)
+for p in "${patches[@]}"; do
+  [[ -e $p ]] || continue
+  echo "applying $(basename "$p")"
+  git -C "$src" apply --whitespace=nowarn "$p"
+done
+
+envs=(-e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target)
+for v in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+  [[ -n ${!v:-} ]] && envs+=(-e "$v")
+done
+if (( quick )); then
+  envs+=(-e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+         -e CARGO_PROFILE_RELEASE_OPT_LEVEL=2)
+fi
+echo "building nono ${NONO_TAG#v} with ${#patches[@]} patch(es) in $NONO_BUILD_IMAGE"
+docker run --rm --network host -u "$(id -u):$(id -g)" "${envs[@]}" \
+  -v "$src":/src -v "$work/target":/target -v "$work/cargo":/cargo -w /src \
+  "$NONO_BUILD_IMAGE" cargo build --release --locked -p nono-cli
+
+bin=$work/target/release/nono
+"$bin" --version
+schema=$("$bin" profile schema)
+[[ $schema == *'"process_policy"'* ]] && echo "with process rules (network.process_policy)"
+if (( install )); then
+  sudo install -m 755 "$bin" "$dest"
+  printf '%s %s\n' "$NONO_TAG" "$(cd "$ROOT" && git rev-parse --short HEAD 2>/dev/null || echo ?)" \
+    | sudo tee "$dest.built" >/dev/null
+  hash -r
+  echo "installed $dest ($(command -v nono) is first on PATH)"
+  echo "restart the proxy service for containers' and VMs' proxies: sudo systemctl restart agent-sandboxes-proxy"
+else
+  echo "$bin  (try it: AIO_NONO=$bin bin/claude-in <workspace>; --install to use it everywhere)"
+fi

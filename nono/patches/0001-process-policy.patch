@@ -1,0 +1,1408 @@
+diff --git a/crates/nono-cli/data/nono-profile.schema.json b/crates/nono-cli/data/nono-profile.schema.json
+index c2281a3..dedce5f 100644
+--- a/crates/nono-cli/data/nono-profile.schema.json
++++ b/crates/nono-cli/data/nono-profile.schema.json
+@@ -175,6 +175,73 @@
+     }
+   },
+   "$defs": {
++    "ProcessPolicy": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "identity": {
++          "description": "Where identities come from. local (default): the proxy reads /proc; scope descendants (default) requires the program to descend from the proxy's own process (nono run). webhook: POST {peer, local} to a Unix-socket service that answers {processes: [{pid, exe, sha256?, ancestors}]} (a standalone nono proxy serving a container or VM).",
++          "oneOf": [
++            {
++              "type": "object",
++              "additionalProperties": false,
++              "required": ["source"],
++              "properties": {
++                "source": { "const": "local" },
++                "scope": { "enum": ["descendants", "any"], "default": "descendants" }
++              }
++            },
++            {
++              "type": "object",
++              "additionalProperties": false,
++              "required": ["source", "url"],
++              "properties": {
++                "source": { "const": "webhook" },
++                "url": { "type": "string", "pattern": "^unix:///" },
++                "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 30000, "default": 1000 }
++              }
++            }
++          ]
++        },
++        "rules": { "type": "array", "items": { "$ref": "#/$defs/ProcessRule" } }
++      }
++    },
++    "ProcessRule": {
++      "type": "object",
++      "additionalProperties": false,
++      "required": ["processes"],
++      "properties": {
++        "hosts": {
++          "type": "array",
++          "items": { "type": "string" },
++          "description": "api.github.com, or *.github.com for its subdomains"
++        },
++        "routes": {
++          "type": "array",
++          "items": { "type": "string" },
++          "description": "custom_credentials names"
++        },
++        "processes": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "oneOf": [
++              { "type": "string", "pattern": "^/", "description": "An executable path or glob (* stays within a path segment)" },
++              {
++                "type": "object",
++                "additionalProperties": false,
++                "required": ["path"],
++                "properties": {
++                  "path": { "type": "string", "pattern": "^/" },
++                  "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
++                  "descendants": { "type": "boolean", "default": false, "description": "Also programs this one started (git -> git-remote-https)" }
++                }
++              }
++            ]
++          }
++        }
++      }
++    },
+     "ProfileMeta": {
+       "type": "object",
+       "description": "Profile metadata.",
+@@ -1001,6 +1068,10 @@
+           "items": { "type": "string" },
+           "description": "Hosts to bypass the upstream proxy and route directly. Supports exact hostnames and wildcard suffixes (e.g., *.example.com)."
+         },
++        "process_policy": {
++          "$ref": "#/$defs/ProcessPolicy",
++          "description": "Hosts and credential routes only named programs may reach, and where the proxy learns which program opened a connection. A rule only narrows: a host it names stays reachable by the programs it lists only. A connection a rule covers is refused when the program can't be identified."
++        },
+         "approval_backends": {
+           "type": "object",
+           "additionalProperties": { "$ref": "#/$defs/ApprovalBackendConfig" },
+diff --git a/crates/nono-cli/src/launch_runtime.rs b/crates/nono-cli/src/launch_runtime.rs
+index 48e4ac0..c0a1a9e 100644
+--- a/crates/nono-cli/src/launch_runtime.rs
++++ b/crates/nono-cli/src/launch_runtime.rs
+@@ -131,6 +131,8 @@ pub(crate) struct OpenUrlIntent {
+ 
+ #[derive(Clone, Debug, Default)]
+ pub(crate) struct ProxyLaunchOptions {
++    /// `network.process_policy`: hosts and routes only named programs may reach.
++    pub(crate) process_policy: Option<nono_proxy::process_identity::ProcessPolicy>,
+     pub(crate) domain_filter: Option<DomainFilterIntent>,
+     pub(crate) endpoint_filter: Option<EndpointFilterIntent>,
+     pub(crate) credentials: Option<CredentialProxyIntent>,
+diff --git a/crates/nono-cli/src/main.rs b/crates/nono-cli/src/main.rs
+index b74257d..5505d1e 100644
+--- a/crates/nono-cli/src/main.rs
++++ b/crates/nono-cli/src/main.rs
+@@ -324,6 +324,7 @@ mod tests {
+             no_proxy: vec!["redis".to_string()],
+             upstream_proxy: None,
+             upstream_bypass: Vec::new(),
++            process_policy: None,
+             network_approval_backends: std::collections::BTreeMap::new(),
+             network_approval_defaults: None,
+             listen_ports: Vec::new(),
+@@ -408,6 +409,7 @@ mod tests {
+             no_proxy: vec!["redis".to_string()],
+             upstream_proxy: None,
+             upstream_bypass: Vec::new(),
++            process_policy: None,
+             network_approval_backends: std::collections::BTreeMap::new(),
+             network_approval_defaults: None,
+             listen_ports: Vec::new(),
+diff --git a/crates/nono-cli/src/profile/mod.rs b/crates/nono-cli/src/profile/mod.rs
+index 43fd596..7dd7f1f 100644
+--- a/crates/nono-cli/src/profile/mod.rs
++++ b/crates/nono-cli/src/profile/mod.rs
+@@ -2065,6 +2065,10 @@ pub struct NetworkConfig {
+     /// Hosts to bypass the upstream proxy and route directly.
+     #[serde(default, rename = "upstream_bypass")]
+     pub upstream_bypass: Vec<String>,
++    /// Hosts and credential routes only named programs may reach, and
++    /// where the proxy learns which program connected.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub process_policy: Option<nono_proxy::process_identity::ProcessPolicy>,
+     /// Where runtime host-approval prompts are sent when a CONNECT target is not
+     /// on the allowlist.
+     ///
+@@ -4257,6 +4261,7 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
+                 &base.network.upstream_bypass,
+                 &child.network.upstream_bypass,
+             ),
++            process_policy: child.network.process_policy.or(base.network.process_policy),
+             approval_backends: {
+                 // Child overrides base by backend name, matching the child-wins
+                 // key semantics used for `security.approval_backends`.
+@@ -7486,6 +7491,7 @@ mod tests {
+                 tls_intercept: None,
+                 upstream_proxy: None,
+                 upstream_bypass: Vec::new(),
++                process_policy: None,
+                 approval_backends: BTreeMap::new(),
+                 approval_defaults: None,
+             },
+@@ -7580,6 +7586,7 @@ mod tests {
+                 tls_intercept: None,
+                 upstream_proxy: None,
+                 upstream_bypass: Vec::new(),
++                process_policy: None,
+                 approval_backends: BTreeMap::new(),
+                 approval_defaults: None,
+             },
+diff --git a/crates/nono-cli/src/profile_runtime.rs b/crates/nono-cli/src/profile_runtime.rs
+index ee42c52..1081730 100644
+--- a/crates/nono-cli/src/profile_runtime.rs
++++ b/crates/nono-cli/src/profile_runtime.rs
+@@ -41,6 +41,7 @@ pub(crate) struct PreparedProfile {
+     pub(crate) no_proxy: Vec<String>,
+     pub(crate) upstream_proxy: Option<String>,
+     pub(crate) upstream_bypass: Vec<String>,
++    pub(crate) process_policy: Option<nono_proxy::process_identity::ProcessPolicy>,
+     /// Named approval backends from the profile `network` section. When
+     /// non-empty, a CONNECT host not on the allowlist triggers a runtime
+     /// approval prompt (instead of an immediate 403).
+@@ -898,6 +899,9 @@ fn prepare_profile_with_options(
+             .as_ref()
+             .map(|profile| profile.network.upstream_bypass.clone())
+             .unwrap_or_default(),
++        process_policy: loaded_profile
++            .as_ref()
++            .and_then(|profile| profile.network.process_policy.clone()),
+         network_approval_backends: loaded_profile
+             .as_ref()
+             .map(|profile| profile.network.approval_backends.clone())
+diff --git a/crates/nono-cli/src/proxy_command.rs b/crates/nono-cli/src/proxy_command.rs
+index 343e2d5..4a2f406 100644
+--- a/crates/nono-cli/src/proxy_command.rs
++++ b/crates/nono-cli/src/proxy_command.rs
+@@ -420,6 +420,7 @@ fn build_launch_options(args: &ProxyArgs) -> Result<ProxyLaunchOptions> {
+     let enable_h2 = args.allow_http2 || network.map(|n| n.allow_http2).unwrap_or(false);
+ 
+     Ok(ProxyLaunchOptions {
++        process_policy: network.and_then(|n| n.process_policy.clone()),
+         domain_filter,
+         endpoint_filter,
+         credentials: credentials_intent,
+diff --git a/crates/nono-cli/src/proxy_runtime.rs b/crates/nono-cli/src/proxy_runtime.rs
+index 504fafb..828bd8f 100644
+--- a/crates/nono-cli/src/proxy_runtime.rs
++++ b/crates/nono-cli/src/proxy_runtime.rs
+@@ -1632,6 +1632,7 @@ pub(crate) fn prepare_proxy_launch_options(
+     };
+ 
+     let opts = ProxyLaunchOptions {
++        process_policy: prepared.process_policy.clone(),
+         domain_filter,
+         endpoint_filter,
+         credentials: credentials_intent,
+@@ -2551,6 +2552,7 @@ pub(crate) fn build_proxy_config_from_flags(
+     let mut proxy_config =
+         network_policy::build_proxy_config(&resolved, &plain_hosts, &denied_hosts);
+     proxy_config.strict_filter = strict_filter;
++    proxy_config.process_policy = proxy.process_policy.clone();
+ 
+     if let Some(ref upstream) = proxy.upstream_proxy {
+         proxy_config.external_proxy = Some(nono_proxy::config::ExternalProxyConfig {
+@@ -4409,6 +4411,7 @@ mod tests {
+             upstream_proxy: None,
+             no_proxy: Vec::new(),
+             upstream_bypass: Vec::new(),
++            process_policy: None,
+             network_approval_backends: std::collections::BTreeMap::new(),
+             network_approval_defaults: None,
+             listen_ports: Vec::new(),
+@@ -4491,6 +4494,7 @@ mod tests {
+             upstream_proxy: None,
+             no_proxy: vec![".internal.corp".to_string()],
+             upstream_bypass: Vec::new(),
++            process_policy: None,
+             network_approval_backends: std::collections::BTreeMap::new(),
+             network_approval_defaults: None,
+             listen_ports: Vec::new(),
+@@ -4568,6 +4572,7 @@ mod tests {
+             upstream_proxy: Some("127.0.0.1:9".to_string()),
+             no_proxy: vec!["redis".to_string(), "*.internal.example".to_string()],
+             upstream_bypass: Vec::new(),
++            process_policy: None,
+             network_approval_backends: std::collections::BTreeMap::new(),
+             network_approval_defaults: None,
+             listen_ports: Vec::new(),
+diff --git a/crates/nono-cli/src/sandbox_prepare.rs b/crates/nono-cli/src/sandbox_prepare.rs
+index 0beece7..9420c47 100644
+--- a/crates/nono-cli/src/sandbox_prepare.rs
++++ b/crates/nono-cli/src/sandbox_prepare.rs
+@@ -562,6 +562,7 @@ pub(crate) struct PreparedSandbox {
+     pub(crate) no_proxy: Vec<String>,
+     pub(crate) upstream_proxy: Option<String>,
+     pub(crate) upstream_bypass: Vec<String>,
++    pub(crate) process_policy: Option<nono_proxy::process_identity::ProcessPolicy>,
+     /// Named approval backends from the profile `network` section. When
+     /// non-empty, a CONNECT host not on the allowlist triggers a runtime
+     /// approval prompt (instead of an immediate 403) at proxy launch time.
+@@ -1584,6 +1585,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
+                 no_proxy: Vec::new(),
+                 upstream_proxy: None,
+                 upstream_bypass: Vec::new(),
++                process_policy: None,
+                 network_approval_backends: std::collections::BTreeMap::new(),
+                 network_approval_defaults: None,
+                 listen_ports: Vec::new(),
+@@ -1656,6 +1658,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
+         no_proxy: profile_no_proxy,
+         upstream_proxy: profile_upstream_proxy,
+         upstream_bypass: profile_upstream_bypass,
++        process_policy: profile_process_policy,
+         network_approval_backends: profile_network_approval_backends,
+         network_approval_defaults: profile_network_approval_defaults,
+         listen_ports: profile_listen_ports,
+@@ -2008,6 +2011,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
+             no_proxy: profile_no_proxy,
+             upstream_proxy: profile_upstream_proxy,
+             upstream_bypass: profile_upstream_bypass,
++            process_policy: profile_process_policy,
+             network_approval_backends: profile_network_approval_backends,
+             network_approval_defaults: profile_network_approval_defaults,
+             listen_ports: profile_listen_ports,
+@@ -3069,6 +3073,7 @@ mod tests {
+             no_proxy: Vec::new(),
+             upstream_proxy: None,
+             upstream_bypass: Vec::new(),
++            process_policy: None,
+             network_approval_backends: std::collections::BTreeMap::new(),
+             network_approval_defaults: None,
+             listen_ports: Vec::new(),
+diff --git a/crates/nono-proxy/src/audit.rs b/crates/nono-proxy/src/audit.rs
+index 53c1817..35fe096 100644
+--- a/crates/nono-proxy/src/audit.rs
++++ b/crates/nono-proxy/src/audit.rs
+@@ -113,6 +113,7 @@ fn denial_category_label(category: &NetworkAuditDenialCategory) -> &'static str
+         NetworkAuditDenialCategory::ConnectBypassesL7 => "connect_bypasses_l7",
+         NetworkAuditDenialCategory::ExternalProxyRejected => "external_proxy_rejected",
+         NetworkAuditDenialCategory::UnsupportedUpgrade => "unsupported_upgrade",
++        NetworkAuditDenialCategory::ProcessDenied => "process_denied",
+     }
+ }
+ 
+@@ -645,6 +646,7 @@ mod tests {
+             NetworkAuditDenialCategory::ConnectBypassesL7,
+             NetworkAuditDenialCategory::ExternalProxyRejected,
+             NetworkAuditDenialCategory::UnsupportedUpgrade,
++            NetworkAuditDenialCategory::ProcessDenied,
+         ] {
+             let json = serde_json::to_string(&category).unwrap();
+             assert_eq!(json, format!("\"{}\"", denial_category_label(&category)));
+diff --git a/crates/nono-proxy/src/config.rs b/crates/nono-proxy/src/config.rs
+index 794f7b0..15b9fb6 100644
+--- a/crates/nono-proxy/src/config.rs
++++ b/crates/nono-proxy/src/config.rs
+@@ -137,6 +137,11 @@ pub struct ProxyConfig {
+     #[serde(default)]
+     pub no_proxy: Vec<String>,
+ 
++    /// Hosts and credential routes only named programs may reach
++    /// (`network.process_policy`). See [`crate::process_identity`].
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub process_policy: Option<crate::process_identity::ProcessPolicy>,
++
+     /// Maximum concurrent connections (0 = unlimited).
+     #[serde(default)]
+     pub max_connections: usize,
+@@ -279,6 +284,7 @@ impl Default for ProxyConfig {
+             direct_connect_ports: Vec::new(),
+             no_proxy: Vec::new(),
+             max_connections: 256,
++            process_policy: None,
+             intercept_ca_dir: None,
+             intercept_parent_ca_pems: None,
+             intercept_ca_env_vars: default_intercept_ca_env_vars(),
+diff --git a/crates/nono-proxy/src/connect.rs b/crates/nono-proxy/src/connect.rs
+index be8863f..2f939dc 100644
+--- a/crates/nono-proxy/src/connect.rs
++++ b/crates/nono-proxy/src/connect.rs
+@@ -549,8 +549,8 @@ async fn run_prompt(
+         port,
+         protocol: "tcp".to_string(),
+         resolved_ips: Vec::new(),
+-        reason: None,
+-        child_pid: 0,
++        reason: crate::process_identity::approval_annotation().1,
++        child_pid: crate::process_identity::approval_annotation().0,
+         session_id: approval.session_id.to_string(),
+     };
+     let configured_timeout = approval.backend.approval_timeout();
+diff --git a/crates/nono-proxy/src/endpoint_approval.rs b/crates/nono-proxy/src/endpoint_approval.rs
+index c7ddc3d..15b01f4 100644
+--- a/crates/nono-proxy/src/endpoint_approval.rs
++++ b/crates/nono-proxy/src/endpoint_approval.rs
+@@ -417,8 +417,15 @@ async fn run_prompt(
+         path: target.path.to_string(),
+         rule_label: shown.rule_label.clone(),
+         operation: shown.operation.map(str::to_string),
+-        reason: Some(reasons.join("; ")),
+-        child_pid: 0,
++        reason: Some(
++            reasons
++                .iter()
++                .cloned()
++                .chain(crate::process_identity::approval_annotation().1)
++                .collect::<Vec<_>>()
++                .join("; "),
++        ),
++        child_pid: crate::process_identity::approval_annotation().0,
+         session_id: registry.session_id().to_string(),
+     };
+     let backend = Arc::clone(backend);
+diff --git a/crates/nono-proxy/src/lib.rs b/crates/nono-proxy/src/lib.rs
+index 03b99a1..d4022d4 100644
+--- a/crates/nono-proxy/src/lib.rs
++++ b/crates/nono-proxy/src/lib.rs
+@@ -36,6 +36,7 @@ pub(crate) mod line_reader;
+ pub mod oauth2;
+ pub mod oauth_capture;
+ pub mod pool;
++pub mod process_identity;
+ pub mod rate_limit;
+ pub mod reverse;
+ pub mod route;
+diff --git a/crates/nono-proxy/src/process_identity.rs b/crates/nono-proxy/src/process_identity.rs
+new file mode 100644
+index 0000000..be57e27
+--- /dev/null
++++ b/crates/nono-proxy/src/process_identity.rs
+@@ -0,0 +1,838 @@
++//! Which program opened a proxy connection, and rules that limit hosts and
++//! credential routes to named programs.
++//!
++//! A rule only ever narrows: a host or route a rule names is reachable only
++//! by the programs it lists; everything else is decided as before. When the
++//! proxy can't tell who connected (the owner exited, several programs share
++//! the socket and disagree, the identity source is down), a connection a
++//! rule covers is refused.
++//!
++//! Identity comes from one of two sources:
++//! - `local`: the proxy looks the client socket up in `/proc` itself. Right
++//!   for `nono run`, where the sandboxed process tree shares the proxy's
++//!   network namespace (and, with `scope: descendants`, must descend from
++//!   the proxy's own process).
++//! - `webhook`: the proxy asks a Unix-socket service, for a standalone
++//!   `nono proxy` serving clients it can't see (a container's or VM's
++//!   network namespace). The service answers for the connection's address
++//!   pair; it is trusted the way an approval backend is.
++
++use globset::{GlobBuilder, GlobMatcher};
++use serde::{Deserialize, Serialize};
++use std::collections::HashMap;
++use std::net::{IpAddr, SocketAddr};
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::Duration;
++
++const DEFAULT_WEBHOOK_TIMEOUT_MS: u64 = 1000;
++const MAX_ANCESTORS: usize = 64;
++const MAX_WEBHOOK_RESPONSE: usize = 64 * 1024;
++const MAX_HASH_CACHE: usize = 1024;
++
++// ------------------------------------------------------------------ config
++
++/// `network.process_policy` in a profile.
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct ProcessPolicy {
++    /// Where identities come from (default: local `/proc`, descendants only).
++    #[serde(default)]
++    pub identity: ProcessIdentitySource,
++    /// Host/route → allowed programs.
++    #[serde(default)]
++    pub rules: Vec<ProcessRule>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
++pub enum ProcessIdentitySource {
++    Local {
++        #[serde(default)]
++        scope: LocalScope,
++    },
++    Webhook {
++        /// `unix:///absolute/path.sock`
++        url: String,
++        #[serde(default = "default_webhook_timeout_ms")]
++        timeout_ms: u64,
++    },
++}
++
++impl Default for ProcessIdentitySource {
++    fn default() -> Self {
++        Self::Local {
++            scope: LocalScope::default(),
++        }
++    }
++}
++
++fn default_webhook_timeout_ms() -> u64 {
++    DEFAULT_WEBHOOK_TIMEOUT_MS
++}
++
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum LocalScope {
++    /// The owner must descend from the proxy's own process (`nono run`).
++    #[default]
++    Descendants,
++    /// Any process the proxy's user can inspect.
++    Any,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct ProcessRule {
++    /// Host patterns: `api.github.com` or `*.github.com` (subdomains only).
++    #[serde(default)]
++    pub hosts: Vec<String>,
++    /// Credential route names (`custom_credentials` keys).
++    #[serde(default)]
++    pub routes: Vec<String>,
++    /// Programs allowed to reach them.
++    pub processes: Vec<ProcessMatcher>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(untagged)]
++pub enum ProcessMatcher {
++    /// An executable path or glob (`/usr/lib/git-core/*`).
++    Path(String),
++    Spec(ProcessSpec),
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct ProcessSpec {
++    pub path: String,
++    /// Hex SHA-256 the executable must have.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub sha256: Option<String>,
++    /// Also match processes this program started (git → git-remote-https).
++    #[serde(default)]
++    pub descendants: bool,
++}
++
++// ------------------------------------------------------------------ identities
++
++/// One process holding the client socket.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct PeerProcess {
++    pub pid: u32,
++    pub exe: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub sha256: Option<String>,
++    /// Parents' executables, nearest first.
++    #[serde(default)]
++    pub ancestors: Vec<String>,
++}
++
++/// What approvals and audit lines get to see about a connection.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct PeerSummary {
++    pub pid: u32,
++    pub exe: String,
++}
++
++tokio::task_local! {
++    /// Set per connection by the accept loop; filled once resolved.
++    pub static CONNECTION_PEER: Arc<OnceLock<PeerSummary>>;
++}
++
++/// The current connection's program, if it was resolved.
++#[must_use]
++pub fn current_peer() -> Option<PeerSummary> {
++    CONNECTION_PEER
++        .try_with(|cell| cell.get().cloned())
++        .ok()
++        .flatten()
++}
++
++/// `(child_pid, reason suffix)` for an approval request.
++#[must_use]
++pub fn approval_annotation() -> (u32, Option<String>) {
++    match current_peer() {
++        Some(p) => (p.pid, Some(format!("program: {} (pid {})", p.exe, p.pid))),
++        None => (0, None),
++    }
++}
++
++// ------------------------------------------------------------------ the gate
++
++struct CompiledMatcher {
++    glob: GlobMatcher,
++    sha256: Option<String>,
++    descendants: bool,
++}
++
++struct CompiledRule {
++    hosts: Vec<String>,
++    routes: Vec<String>,
++    processes: Vec<CompiledMatcher>,
++    label: String,
++}
++
++/// Compiled process rules plus the identity source.
++pub struct ProcessGate {
++    rules: Vec<CompiledRule>,
++    source: ProcessIdentitySource,
++    scope_root: Option<u32>,
++    needs_hash: bool,
++    hash_cache: Mutex<HashMap<(u64, u64, i64, u64), String>>,
++}
++
++impl std::fmt::Debug for ProcessGate {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("ProcessGate")
++            .field("rules", &self.rules.len())
++            .field("source", &self.source)
++            .field("scope_root", &self.scope_root)
++            .finish()
++    }
++}
++
++impl ProcessGate {
++    /// `own_pid`: the proxy's process, the root for `scope: descendants`.
++    pub fn new(policy: &ProcessPolicy, own_pid: u32) -> Result<Self, String> {
++        let mut rules = Vec::with_capacity(policy.rules.len());
++        let mut needs_hash = false;
++        for (i, r) in policy.rules.iter().enumerate() {
++            if r.hosts.is_empty() && r.routes.is_empty() {
++                return Err(format!(
++                    "process_policy.rules[{i}]: name at least one host or route"
++                ));
++            }
++            if r.processes.is_empty() {
++                return Err(format!(
++                    "process_policy.rules[{i}]: list at least one program (an empty list would refuse everyone; leave the host out of the allowlist instead)"
++                ));
++            }
++            let mut processes = Vec::with_capacity(r.processes.len());
++            for m in &r.processes {
++                let (path, sha256, descendants) = match m {
++                    ProcessMatcher::Path(p) => (p.as_str(), None, false),
++                    ProcessMatcher::Spec(s) => (s.path.as_str(), s.sha256.clone(), s.descendants),
++                };
++                if !path.starts_with('/') {
++                    return Err(format!(
++                        "process_policy.rules[{i}]: '{path}': an absolute executable path"
++                    ));
++                }
++                if let Some(h) = &sha256
++                    && !(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
++                {
++                    return Err(format!(
++                        "process_policy.rules[{i}]: '{path}': sha256 is 64 hex digits"
++                    ));
++                }
++                needs_hash |= sha256.is_some();
++                let glob = GlobBuilder::new(path)
++                    .literal_separator(true)
++                    .build()
++                    .map_err(|e| format!("process_policy.rules[{i}]: '{path}': {e}"))?
++                    .compile_matcher();
++                processes.push(CompiledMatcher {
++                    glob,
++                    sha256: sha256.map(|h| h.to_ascii_lowercase()),
++                    descendants,
++                });
++            }
++            for h in &r.hosts {
++                let bare = h.strip_prefix("*.").unwrap_or(h);
++                if bare.is_empty() || bare.contains(['*', '/', ':', ' ']) {
++                    return Err(format!(
++                        "process_policy.rules[{i}]: host '{h}': a name, or *.name for its subdomains"
++                    ));
++                }
++            }
++            let label = r
++                .hosts
++                .iter()
++                .chain(r.routes.iter())
++                .cloned()
++                .collect::<Vec<_>>()
++                .join(",");
++            rules.push(CompiledRule {
++                hosts: r.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
++                routes: r
++                    .routes
++                    .iter()
++                    .map(|x| x.trim_matches('/').to_string())
++                    .collect(),
++                processes,
++                label,
++            });
++        }
++        if let ProcessIdentitySource::Webhook { url, timeout_ms } = &policy.identity {
++            let path = url.strip_prefix("unix://").unwrap_or("");
++            if !path.starts_with('/') {
++                return Err(format!(
++                    "process_policy.identity.url: unix:///absolute/path.sock, not '{url}'"
++                ));
++            }
++            if *timeout_ms == 0 || *timeout_ms > 30_000 {
++                return Err("process_policy.identity.timeout_ms: 1 to 30000".to_string());
++            }
++        }
++        let scope_root = match policy.identity {
++            ProcessIdentitySource::Local {
++                scope: LocalScope::Descendants,
++            } => Some(own_pid),
++            _ => None,
++        };
++        Ok(Self {
++            rules,
++            source: policy.identity.clone(),
++            scope_root,
++            needs_hash,
++            hash_cache: Mutex::new(HashMap::new()),
++        })
++    }
++
++    #[must_use]
++    pub fn is_empty(&self) -> bool {
++        self.rules.is_empty()
++    }
++
++    /// Indices of the rules that cover a target.
++    #[must_use]
++    pub fn applicable(&self, host: &str, route: Option<&str>) -> Vec<usize> {
++        let host = host.trim_end_matches('.').to_ascii_lowercase();
++        let route = route.map(|r| r.trim_matches('/'));
++        self.rules
++            .iter()
++            .enumerate()
++            .filter(|(_, r)| {
++                r.hosts.iter().any(|p| host_matches(p, &host))
++                    || route.is_some_and(|rt| r.routes.iter().any(|x| x == rt))
++            })
++            .map(|(i, _)| i)
++            .collect()
++    }
++
++    /// Every rule in `rules` must admit every owner of the socket.
++    pub fn check(&self, rules: &[usize], owners: &[PeerProcess]) -> Result<(), String> {
++        if owners.is_empty() {
++            return Err("the program that connected couldn't be identified".to_string());
++        }
++        for &i in rules {
++            let rule = &self.rules[i];
++            for o in owners {
++                if !rule.processes.iter().any(|m| matcher_admits(m, o)) {
++                    return Err(format!(
++                        "{} (pid {}) is not a program allowed for {}",
++                        o.exe, o.pid, rule.label
++                    ));
++                }
++            }
++        }
++        Ok(())
++    }
++
++    /// The processes holding the client end of `peer` → `local`.
++    pub async fn resolve(&self, peer: SocketAddr, local: SocketAddr) -> Vec<PeerProcess> {
++        match &self.source {
++            ProcessIdentitySource::Local { .. } => {
++                let scope_root = self.scope_root;
++                let needs_hash = self.needs_hash;
++                let owners = tokio::task::spawn_blocking(move || {
++                    resolve_local(peer, local, scope_root, needs_hash)
++                })
++                .await
++                .unwrap_or_default();
++                if needs_hash {
++                    owners
++                        .into_iter()
++                        .map(|mut o| {
++                            o.sha256 = o.sha256.take().or_else(|| self.hash_pid(o.pid));
++                            o
++                        })
++                        .collect()
++                } else {
++                    owners
++                }
++            }
++            ProcessIdentitySource::Webhook { url, timeout_ms } => {
++                let path = url.trim_start_matches("unix://").to_string();
++                match tokio::time::timeout(
++                    Duration::from_millis(*timeout_ms),
++                    ask_webhook(&path, peer, local),
++                )
++                .await
++                {
++                    Ok(Ok(owners)) => owners,
++                    Ok(Err(e)) => {
++                        tracing::warn!("process identity webhook {}: {}", url, e);
++                        Vec::new()
++                    }
++                    Err(_) => {
++                        tracing::warn!("process identity webhook {}: timed out", url);
++                        Vec::new()
++                    }
++                }
++            }
++        }
++    }
++
++    /// SHA-256 of a process's executable, cached by inode and mtime.
++    fn hash_pid(&self, pid: u32) -> Option<String> {
++        #[cfg(target_os = "linux")]
++        {
++            use sha2::Digest;
++            use std::io::Read;
++            use std::os::unix::fs::MetadataExt;
++            let path = format!("/proc/{pid}/exe");
++            let meta = std::fs::metadata(&path).ok()?;
++            let key = (meta.dev(), meta.ino(), meta.mtime(), meta.size());
++            if let Some(h) = self.hash_cache.lock().ok()?.get(&key) {
++                return Some(h.clone());
++            }
++            let mut f = std::fs::File::open(&path).ok()?;
++            let mut hasher = sha2::Sha256::new();
++            let mut buf = vec![0u8; 64 * 1024];
++            loop {
++                let n = f.read(&mut buf).ok()?;
++                if n == 0 {
++                    break;
++                }
++                hasher.update(&buf[..n]);
++            }
++            let hex: String = hasher
++                .finalize()
++                .iter()
++                .map(|b| format!("{b:02x}"))
++                .collect();
++            if let Ok(mut c) = self.hash_cache.lock() {
++                if c.len() >= MAX_HASH_CACHE {
++                    c.clear();
++                }
++                c.insert(key, hex.clone());
++            }
++            Some(hex)
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            let _ = pid;
++            None
++        }
++    }
++}
++
++fn host_matches(pattern: &str, host: &str) -> bool {
++    match pattern.strip_prefix("*.") {
++        Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(&format!(".{suffix}")),
++        None => pattern == host,
++    }
++}
++
++fn matcher_admits(m: &CompiledMatcher, p: &PeerProcess) -> bool {
++    if m.glob.is_match(&p.exe) {
++        return match &m.sha256 {
++            Some(want) => p.sha256.as_deref() == Some(want.as_str()),
++            None => true,
++        };
++    }
++    // An ancestor's hash isn't known; a pinned hash matches the program itself only.
++    m.descendants && m.sha256.is_none() && p.ancestors.iter().any(|a| m.glob.is_match(a))
++}
++
++// ------------------------------------------------------------------ local (/proc)
++
++#[cfg(target_os = "linux")]
++fn resolve_local(
++    peer: SocketAddr,
++    local: SocketAddr,
++    scope_root: Option<u32>,
++    _needs_hash: bool,
++) -> Vec<PeerProcess> {
++    let Some(inode) = find_client_inode(peer, local) else {
++        tracing::debug!("process identity: no socket for {} -> {}", peer, local);
++        return Vec::new();
++    };
++    let target = format!("socket:[{inode}]");
++    let mut owners = Vec::new();
++    let Ok(procs) = std::fs::read_dir("/proc") else {
++        return owners;
++    };
++    for entry in procs.flatten() {
++        let Some(pid) = entry
++            .file_name()
++            .to_str()
++            .and_then(|s| s.parse::<u32>().ok())
++        else {
++            continue;
++        };
++        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
++            continue;
++        };
++        let holds = fds.flatten().any(|fd| {
++            std::fs::read_link(fd.path())
++                .map(|l| l.as_os_str() == target.as_str())
++                .unwrap_or(false)
++        });
++        if !holds {
++            continue;
++        }
++        let (chain, ancestors) = ancestry(pid, scope_root);
++        if let Some(root) = scope_root
++            && !chain.contains(&root)
++        {
++            tracing::debug!(
++                "process identity: pid {} holds the socket but isn't under {}",
++                pid,
++                root
++            );
++            // An owner outside the sandbox: report it so the rule refuses it.
++            owners.push(PeerProcess {
++                pid,
++                exe: format!("{} (outside the sandbox)", exe_of(pid)),
++                sha256: None,
++                ancestors: Vec::new(),
++            });
++            continue;
++        }
++        owners.push(PeerProcess {
++            pid,
++            exe: exe_of(pid),
++            sha256: None,
++            ancestors,
++        });
++    }
++    owners
++}
++
++#[cfg(not(target_os = "linux"))]
++fn resolve_local(
++    _peer: SocketAddr,
++    _local: SocketAddr,
++    _scope_root: Option<u32>,
++    _needs_hash: bool,
++) -> Vec<PeerProcess> {
++    Vec::new()
++}
++
++#[cfg(target_os = "linux")]
++fn exe_of(pid: u32) -> String {
++    std::fs::read_link(format!("/proc/{pid}/exe"))
++        .map(|p| {
++            p.to_string_lossy()
++                .trim_end_matches(" (deleted)")
++                .to_string()
++        })
++        .unwrap_or_else(|_| "?".to_string())
++}
++
++#[cfg(target_os = "linux")]
++fn ppid_of(pid: u32) -> Option<u32> {
++    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
++    // pid (comm) state ppid ... — comm may contain spaces and parentheses
++    let rest = &stat[stat.rfind(')')? + 1..];
++    rest.split_whitespace().nth(1)?.parse().ok()
++}
++
++/// (pid chain up to and including the scope root or pid 1, parents' exes
++/// below the scope root, nearest first)
++#[cfg(target_os = "linux")]
++fn ancestry(pid: u32, scope_root: Option<u32>) -> (Vec<u32>, Vec<String>) {
++    let mut chain = Vec::new();
++    let mut exes = Vec::new();
++    let mut cur = pid;
++    for _ in 0..MAX_ANCESTORS {
++        let Some(pp) = ppid_of(cur) else { break };
++        if pp == 0 {
++            break;
++        }
++        chain.push(pp);
++        if Some(pp) == scope_root || pp == 1 {
++            break;
++        }
++        exes.push(exe_of(pp));
++        cur = pp;
++    }
++    (chain, exes)
++}
++
++/// The inode of the client's socket: the row whose local end is `peer` and
++/// remote end is `local` (the proxy's listener side).
++#[cfg(target_os = "linux")]
++fn find_client_inode(peer: SocketAddr, local: SocketAddr) -> Option<u64> {
++    for table in ["/proc/self/net/tcp", "/proc/self/net/tcp6"] {
++        let Ok(text) = std::fs::read_to_string(table) else {
++            continue;
++        };
++        if let Some(inode) = find_inode_in_table(&text, peer, local) {
++            return Some(inode);
++        }
++    }
++    None
++}
++
++/// Parse a `/proc/net/tcp{,6}` table for the row `peer` → `local`.
++pub fn find_inode_in_table(text: &str, peer: SocketAddr, local: SocketAddr) -> Option<u64> {
++    let want_l = canonical(peer);
++    let want_r = canonical(local);
++    for line in text.lines().skip(1) {
++        let cols: Vec<&str> = line.split_whitespace().collect();
++        if cols.len() < 10 {
++            continue;
++        }
++        let (Some(l), Some(r)) = (parse_hex_addr(cols[1]), parse_hex_addr(cols[2])) else {
++            continue;
++        };
++        if canonical(l) == want_l && canonical(r) == want_r {
++            let inode: u64 = cols[9].parse().ok()?;
++            if inode != 0 {
++                return Some(inode);
++            }
++        }
++    }
++    None
++}
++
++fn canonical(a: SocketAddr) -> (IpAddr, u16) {
++    (a.ip().to_canonical(), a.port())
++}
++
++/// `0100007F:1F90` (IPv4) or 32 hex digits + port (IPv6); each 32-bit word
++/// is the kernel's in-memory (network-order) value printed as a native u32.
++fn parse_hex_addr(s: &str) -> Option<SocketAddr> {
++    let (ip, port) = s.split_once(':')?;
++    let port = u16::from_str_radix(port, 16).ok()?;
++    let word = |i: usize| -> Option<[u8; 4]> {
++        Some(u32::from_str_radix(ip.get(i * 8..i * 8 + 8)?, 16).ok()?.to_ne_bytes())
++    };
++    let addr = match ip.len() {
++        8 => IpAddr::from(word(0)?),
++        32 => {
++            let mut b = [0u8; 16];
++            for i in 0..4 {
++                b[i * 4..i * 4 + 4].copy_from_slice(&word(i)?);
++            }
++            IpAddr::from(b)
++        }
++        _ => return None,
++    };
++    Some(SocketAddr::new(addr, port))
++}
++
++// ------------------------------------------------------------------ webhook
++
++#[derive(Deserialize)]
++struct WebhookAnswer {
++    #[serde(default)]
++    processes: Vec<PeerProcess>,
++}
++
++async fn ask_webhook(
++    path: &str,
++    peer: SocketAddr,
++    local: SocketAddr,
++) -> Result<Vec<PeerProcess>, String> {
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++    #[cfg(unix)]
++    {
++        let mut s = tokio::net::UnixStream::connect(path)
++            .await
++            .map_err(|e| format!("connect: {e}"))?;
++        let body = serde_json::json!({"peer": peer.to_string(), "local": local.to_string()})
++            .to_string();
++        let req = format!(
++            "POST /identify HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
++            body.len(),
++            body
++        );
++        s.write_all(req.as_bytes())
++            .await
++            .map_err(|e| format!("write: {e}"))?;
++        let mut buf = Vec::new();
++        (&mut s)
++            .take(MAX_WEBHOOK_RESPONSE as u64)
++            .read_to_end(&mut buf)
++            .await
++            .map_err(|e| format!("read: {e}"))?;
++        let text = String::from_utf8_lossy(&buf);
++        let (head, body) = text
++            .split_once("\r\n\r\n")
++            .ok_or("a response without headers")?;
++        let status = head
++            .split_whitespace()
++            .nth(1)
++            .ok_or("no status line")?;
++        if status != "200" {
++            return Err(format!("status {status}"));
++        }
++        let ans: WebhookAnswer =
++            serde_json::from_str(body.trim()).map_err(|e| format!("bad JSON: {e}"))?;
++        Ok(ans.processes)
++    }
++    #[cfg(not(unix))]
++    {
++        let _ = (path, peer, local);
++        Err("Unix sockets only".to_string())
++    }
++}
++
++// ------------------------------------------------------------------ tests
++
++#[cfg(test)]
++#[allow(clippy::unwrap_used)]
++mod tests {
++    use super::*;
++
++    fn gate(json: &str) -> ProcessGate {
++        let p: ProcessPolicy = serde_json::from_str(json).unwrap();
++        ProcessGate::new(&p, 1).unwrap()
++    }
++
++    fn proc_(exe: &str, ancestors: &[&str]) -> PeerProcess {
++        PeerProcess {
++            pid: 42,
++            exe: exe.into(),
++            sha256: None,
++            ancestors: ancestors.iter().map(|s| s.to_string()).collect(),
++        }
++    }
++
++    const GH: &str = r#"{"rules":[{"hosts":["api.github.com","*.githubusercontent.com"],"routes":["pool_github"],
++        "processes":["/usr/bin/gh",{"path":"/usr/bin/git","descendants":true}]}]}"#;
++
++    #[test]
++    fn applicable_by_host_wildcard_and_route() {
++        let g = gate(GH);
++        assert_eq!(g.applicable("api.github.com", None), vec![0]);
++        assert_eq!(g.applicable("API.GitHub.com.", None), vec![0]);
++        assert_eq!(g.applicable("raw.githubusercontent.com", None), vec![0]);
++        assert!(g.applicable("githubusercontent.com", None).is_empty());
++        assert!(g.applicable("example.com", None).is_empty());
++        assert_eq!(g.applicable("127.0.0.1", Some("/pool_github/")), vec![0]);
++    }
++
++    #[test]
++    fn check_programs_descendants_and_unknown() {
++        let g = gate(GH);
++        assert!(g.check(&[0], &[proc_("/usr/bin/gh", &[])]).is_ok());
++        assert!(g.check(&[0], &[proc_("/usr/bin/curl", &["/usr/bin/bash"])]).is_err());
++        // git-remote-https started by git
++        assert!(g
++            .check(&[0], &[proc_("/usr/lib/git-core/git-remote-https", &["/usr/bin/git", "/usr/bin/bash"])])
++            .is_ok());
++        // gh's children aren't covered (no descendants flag)
++        assert!(g.check(&[0], &[proc_("/usr/bin/curl", &["/usr/bin/gh"])]).is_err());
++        // nobody identified
++        assert!(g.check(&[0], &[]).is_err());
++        // every owner must pass
++        assert!(g
++            .check(&[0], &[proc_("/usr/bin/gh", &[]), proc_("/usr/bin/python3", &[])])
++            .is_err());
++        // no rule applies: nothing to check
++        assert!(g.check(&[], &[proc_("/usr/bin/curl", &[])]).is_ok());
++    }
++
++    #[test]
++    fn sha256_pins_the_program_itself() {
++        let h = "a".repeat(64);
++        let g = gate(&format!(
++            r#"{{"rules":[{{"hosts":["x.example"],"processes":[{{"path":"/usr/bin/gh","sha256":"{h}"}}]}}]}}"#
++        ));
++        let mut p = proc_("/usr/bin/gh", &[]);
++        assert!(g.check(&[0], &[p.clone()]).is_err());
++        p.sha256 = Some(h.clone());
++        assert!(g.check(&[0], &[p]).is_ok());
++    }
++
++    #[test]
++    fn globs_stay_within_a_segment() {
++        let g = gate(r#"{"rules":[{"hosts":["x.example"],"processes":["/usr/lib/git-core/*"]}]}"#);
++        assert!(g.check(&[0], &[proc_("/usr/lib/git-core/git-remote-https", &[])]).is_ok());
++        assert!(g.check(&[0], &[proc_("/usr/lib/git-core/sub/evil", &[])]).is_err());
++    }
++
++    #[test]
++    fn config_errors() {
++        for bad in [
++            r#"{"rules":[{"processes":["/usr/bin/gh"]}]}"#,
++            r#"{"rules":[{"hosts":["a.example"],"processes":[]}]}"#,
++            r#"{"rules":[{"hosts":["a.example"],"processes":["gh"]}]}"#,
++            r#"{"rules":[{"hosts":["a.*.example"],"processes":["/usr/bin/gh"]}]}"#,
++            r#"{"rules":[{"hosts":["a.example"],"processes":[{"path":"/usr/bin/gh","sha256":"xyz"}]}]}"#,
++            r#"{"identity":{"source":"webhook","url":"http://x"},"rules":[]}"#,
++        ] {
++            let p: ProcessPolicy = serde_json::from_str(bad).unwrap();
++            assert!(ProcessGate::new(&p, 1).is_err(), "{bad}");
++        }
++        assert!(serde_json::from_str::<ProcessPolicy>(r#"{"rulez":[]}"#).is_err());
++    }
++
++    #[test]
++    fn proc_net_tcp_parsing() {
++        // 127.0.0.1:45678 -> 127.0.0.1:3128, and the server side
++        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
++   0: 0100007F:B26E 0100007F:0C38 01 00000000:00000000 00:00000000 00000000  1000        0 555 1 0000000000000000 20 4 30 10 -1
++   1: 0100007F:0C38 0100007F:B26E 01 00000000:00000000 00:00000000 00000000  1000        0 666 1 0000000000000000 20 4 30 10 -1";
++        let peer: SocketAddr = "127.0.0.1:45678".parse().unwrap();
++        let local: SocketAddr = "127.0.0.1:3128".parse().unwrap();
++        if cfg!(target_endian = "little") {
++            assert_eq!(find_inode_in_table(table, peer, local), Some(555));
++            assert_eq!(find_inode_in_table(table, local, peer), Some(666));
++        }
++        // IPv6 loopback ::1 and a v4-mapped peer compare canonically
++        let t6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
++   0: 0000000000000000FFFF00000100007F:B26E 0000000000000000FFFF00000100007F:0C38 01 00000000:00000000 00:00000000 00000000  1000        0 777 1";
++        if cfg!(target_endian = "little") {
++            assert_eq!(find_inode_in_table(t6, peer, local), Some(777));
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    #[tokio::test]
++    async fn resolves_its_own_connection() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
++        let (server, peer) = listener.accept().await.unwrap();
++        let p: ProcessPolicy = serde_json::from_str(r#"{"identity":{"source":"local","scope":"any"}}"#).unwrap();
++        let g = ProcessGate::new(&p, std::process::id()).unwrap();
++        let owners = g.resolve(peer, server.local_addr().unwrap()).await;
++        assert_eq!(owners.len(), 1, "{owners:?}");
++        assert_eq!(owners[0].pid, std::process::id());
++        assert_eq!(owners[0].exe, exe_of(std::process::id()));
++        drop(client);
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn webhook_answers() {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        let dir = std::env::temp_dir().join(format!("nono-ident-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let sock = dir.join("id.sock");
++        let _ = std::fs::remove_file(&sock);
++        let l = tokio::net::UnixListener::bind(&sock).unwrap();
++        tokio::spawn(async move {
++            let (mut s, _) = l.accept().await.unwrap();
++            let mut buf = vec![0u8; 4096];
++            let n = s.read(&mut buf).await.unwrap();
++            let req = String::from_utf8_lossy(&buf[..n]).to_string();
++            assert!(req.contains("\"peer\":\"172.30.5.2:41234\""), "{req}");
++            let body = r#"{"processes":[{"pid":7,"exe":"/usr/bin/gh","ancestors":["/bin/bash"]}]}"#;
++            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
++            s.write_all(resp.as_bytes()).await.unwrap();
++        });
++        let p: ProcessPolicy = serde_json::from_str(&format!(
++            r#"{{"identity":{{"source":"webhook","url":"unix://{}"}}}}"#,
++            sock.display()
++        ))
++        .unwrap();
++        let g = ProcessGate::new(&p, 1).unwrap();
++        let owners = g
++            .resolve("172.30.5.2:41234".parse().unwrap(), "172.30.5.1:3128".parse().unwrap())
++            .await;
++        assert_eq!(owners, vec![PeerProcess {
++            pid: 7,
++            exe: "/usr/bin/gh".into(),
++            sha256: None,
++            ancestors: vec!["/bin/bash".into()],
++        }]);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/crates/nono-proxy/src/server.rs b/crates/nono-proxy/src/server.rs
+index 0ea1d5d..0e05ada 100644
+--- a/crates/nono-proxy/src/server.rs
++++ b/crates/nono-proxy/src/server.rs
+@@ -1047,6 +1047,8 @@ struct ProxyState {
+     /// itself (absolute-form `http://127.0.0.1:{bound_port}/…`) and re-route
+     /// them to the reverse-proxy credential-injection path.
+     bound_port: u16,
++    /// Process rules and the identity source (`process_policy`), if any.
++    process_gate: Option<Arc<crate::process_identity::ProcessGate>>,
+ }
+ 
+ impl ProxyState {
+@@ -1572,6 +1574,13 @@ pub async fn start_with_network_approval(
+ 
+     let enable_h2 = config.enable_h2;
+     let intercept_ca_env_vars = config.intercept_ca_env_vars.clone();
++    let process_gate = match config.process_policy.as_ref() {
++        Some(policy) => Some(Arc::new(
++            crate::process_identity::ProcessGate::new(policy, std::process::id())
++                .map_err(ProxyError::Config)?,
++        )),
++        None => None,
++    };
+     let state = Arc::new(ProxyState {
+         filter,
+         route_filter,
+@@ -1600,6 +1609,7 @@ pub async fn start_with_network_approval(
+         enable_h2,
+         h2_cache: UpstreamH2Cache::new(),
+         bound_port: port,
++        process_gate,
+     });
+ 
+     // Spawn accept loop as a task within the current runtime.
+@@ -1652,12 +1662,13 @@ async fn accept_loop(
+ 
+                         debug!("Accepted connection from {}", addr);
+                         let state = Arc::clone(&state);
+-                        tokio::spawn(async move {
++                        let peer_slot = Arc::new(std::sync::OnceLock::new());
++                        tokio::spawn(crate::process_identity::CONNECTION_PEER.scope(peer_slot, async move {
+                             if let Err(e) = handle_connection(stream, &state).await {
+                                 debug!("Connection handler error: {}", e);
+                             }
+                             state.active_connections.fetch_sub(1, Ordering::Relaxed);
+-                        });
++                        }));
+                     }
+                     Err(e) => {
+                         warn!("Accept error: {}", e);
+@@ -1711,6 +1722,91 @@ fn normalize_authority(authority: &str) -> String {
+     }
+ }
+ 
++/// Where a request is going, as process rules see it: (host, port, credential
++/// route, audit mode). `None` when the line can't be read; the dispatch below
++/// rejects those.
++fn process_rule_target(
++    first_line: &str,
++    state: &ProxyState,
++) -> Option<(String, u16, Option<String>, audit::ProxyMode)> {
++    let mut parts = first_line.split_whitespace();
++    let method = parts.next()?;
++    let target = parts.next()?;
++    let reverse = |path: &str| {
++        let prefix = path.trim_start_matches('/').split(['/', '?']).next().unwrap_or("");
++        let route = state.route_store.get(prefix)?;
++        let hp = route.upstream_host_port.clone().or_else(|| {
++            let u = Url::parse(&route.upstream).ok()?;
++            Some(crate::route::format_host_port(u.host_str()?, u.port_or_known_default()?))
++        })?;
++        let (host, port) = connect_target_from_normalized_authority(&hp)?;
++        Some((host, port, Some(prefix.to_string()), audit::ProxyMode::Reverse))
++    };
++    if method == "CONNECT" {
++        let hp = normalize_authority(target);
++        let (host, port) = connect_target_from_normalized_authority(&hp)?;
++        let route = state
++            .route_store
++            .lookup_by_upstream(&hp)
++            .map(|(prefix, _)| prefix.to_string());
++        return Some((host, port, route, audit::ProxyMode::Connect));
++    }
++    if target.starts_with("http://") || target.starts_with("https://") {
++        let url = Url::parse(target).ok()?;
++        let host = url.host_str()?.trim_matches(['[', ']']).to_string();
++        let port = url.port_or_known_default()?;
++        if port == state.bound_port {
++            // absolute-form to the proxy itself: a reverse route by path
++            return reverse(url.path());
++        }
++        let hp = crate::route::format_host_port(&host, port);
++        let route = state
++            .route_store
++            .lookup_by_upstream(&hp)
++            .map(|(prefix, _)| prefix.to_string());
++        return Some((host, port, route, audit::ProxyMode::Connect));
++    }
++    reverse(target)
++}
++
++/// Resolve the connecting program (always, when a process policy is set, so
++/// approvals and the audit log can name it) and apply the rules covering the
++/// target. `Some(..)` is a refusal.
++async fn check_process_rules(
++    gate: &crate::process_identity::ProcessGate,
++    stream: &tokio::net::TcpStream,
++    first_line: &str,
++    state: &ProxyState,
++) -> Option<(String, u16, audit::ProxyMode, String)> {
++    let (host, port, route, mode) = process_rule_target(first_line, state)?;
++    let rules = gate.applicable(&host, route.as_deref());
++    let (Ok(peer), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
++        return (!rules.is_empty()).then(|| {
++            (host.clone(), port, mode, "the connection has no address to look up".to_string())
++        });
++    };
++    let owners = gate.resolve(peer, local).await;
++    if let Some(first) = owners.first() {
++        let _ = crate::process_identity::CONNECTION_PEER.try_with(|slot| {
++            slot.set(crate::process_identity::PeerSummary {
++                pid: first.pid,
++                exe: first.exe.clone(),
++            })
++        });
++    }
++    let verdict = gate.check(&rules, &owners);
++    let exes: Vec<&str> = owners.iter().map(|o| o.exe.as_str()).collect();
++    info!(
++        target: audit::AUDIT_TARGET,
++        "proxy request process host={host} port={port} pid={} exe={} rules={} decision={}",
++        owners.first().map(|o| o.pid).unwrap_or(0),
++        if exes.is_empty() { "?".to_string() } else { exes.join(",") },
++        rules.len(),
++        if verdict.is_ok() { "allow" } else { "deny" },
++    );
++    verdict.err().map(|reason| (host, port, mode, reason))
++}
++
+ /// Handle a single client connection.
+ ///
+ /// Reads the first HTTP line to determine the proxy mode:
+@@ -1764,6 +1860,31 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
+ 
+     let first_line = first_line.trim_end();
+ 
++    if let Some(gate) = state.process_gate.as_ref()
++        && let Some((host, port, mode, reason)) =
++            check_process_rules(gate, &stream, first_line, state).await
++    {
++        audit::log_denied(
++            state.audit_log.as_ref(),
++            mode,
++            &audit::EventContext {
++                denial_category: Some(nono::undo::NetworkAuditDenialCategory::ProcessDenied),
++                ..audit::EventContext::default()
++            },
++            &host,
++            port,
++            &reason,
++        );
++        let body = format!("nono: {reason}\n");
++        let response = format!(
++            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
++            body.len(),
++            body
++        );
++        stream.write_all(response.as_bytes()).await?;
++        return Ok(());
++    }
++
+     // Dispatch by method
+     if first_line.starts_with("CONNECT ") {
+         // Resolve how the transparent CONNECT path treats Proxy-Authorization.
+diff --git a/crates/nono/src/undo/types.rs b/crates/nono/src/undo/types.rs
+index 5511857..0c5ea86 100644
+--- a/crates/nono/src/undo/types.rs
++++ b/crates/nono/src/undo/types.rs
+@@ -296,6 +296,8 @@ pub enum NetworkAuditDenialCategory {
+     ConnectBypassesL7,
+     ExternalProxyRejected,
+     UnsupportedUpgrade,
++    /// A process rule: the program that connected may not reach the target.
++    ProcessDenied,
+ }
+ 
+ /// A single network audit event captured by the proxy.

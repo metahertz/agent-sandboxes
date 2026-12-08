@@ -5,3 +5,5 @@
 NONO_TAG=v0.82.0
 NONO_SHA256_amd64=c3bd8613bb9072123318afeeaf334ebdd736064f71f631c896fbd65ebddcbb94
 NONO_SHA256_arm64=fe6d06d68f77b8f696788d35f7cdd6c958b831f31619506c83c83cebf4c4dda8
+# bin/build-nono: nono from source (this tag + nono/patches/), built in this image
+NONO_BUILD_IMAGE=rust:1.100.1-bookworm

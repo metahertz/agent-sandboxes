@@ -114,14 +114,14 @@ cp nono/hermes-sandbox.jsonc ~/.config/nono/profiles/
 install -m 700 nono/aio-env.sh ~/.config/nono/hooks/
 
 say "System services (as $USER)"
-for u in agent-sandboxes-ui agent-sandboxes-proxy; do
+for u in agent-sandboxes-ui agent-sandboxes-proxy agent-sandboxes-identity; do
   bin/render-host-file "systemd/$u.service" | sudo tee "/etc/systemd/system/$u.service" >/dev/null
 done
 sudo install -m 644 pam.d/agent-sandboxes /etc/pam.d/
 sudo loginctl enable-linger "$USER"
 sudo systemctl daemon-reload
 mkdir -p monitoring/data/nono-logs ~/.local/state/nono
-sudo systemctl enable --now agent-sandboxes-proxy agent-sandboxes-ui
+sudo systemctl enable --now agent-sandboxes-proxy agent-sandboxes-ui agent-sandboxes-identity
 
 if (( IMAGE )); then
   image=$(sed -n 's/^\s*image:\s*\(\S\+\).*/\1/p' compose.workspace.yaml | head -1)

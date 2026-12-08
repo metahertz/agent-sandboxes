@@ -79,6 +79,9 @@ HERMES_OPT = ROOT / "opt" / "hermes"              # bin/install-hermes: read-onl
 HERMES_BIN = HERMES_OPT / "hermes-agent" / ".hermes" / "bin" / "hermes"
 GOOGLE_TOKEN = ROOT / "bin" / "google-token"      # nono's proxy runs it for Google grants
 GITHUB_APP_TOKEN = ROOT / "bin" / "github-app-token"   # ... and this for GitHub App installation tokens
+# Which program in a container opened a connection (ui/identityd.py, as root
+# with only /proc access): containers' nono proxies ask it for token programs
+IDENTITY_SOCK = Path("/run/agent-sandboxes-identity/identity.sock")
 MCP_TEMPLATE = ROOT / "mcp.json.template"
 CLAUDE_MD_DEFAULT = ROOT / "ui" / "claude-md-additions.md"   # sandbox notes for workspaces' CLAUDE.md
 CLAUDE_MD_CUSTOM = ROOT / "state" / "claude-md-additions.md"  # the Settings page's edited copy
@@ -1464,6 +1467,7 @@ async def pool_listing() -> dict:
                                       for kk in ("label", "allow", "ask", "deny")} for k, v in ps.items()}
                             for svc, ps in netpolicy.RULE_PRESETS.items()},
             "noRules": list(NO_RULES),
+            "programPresets": netpolicy.PROGRAM_PRESETS,
             "nono": await asyncio.to_thread(netpolicy.nono_caps),
             "netModes": NET_MODES}
 
@@ -1579,7 +1583,7 @@ def add_token(body: dict) -> dict:
 # What a token's listing may show of its settings (never the value)
 TOKEN_SETTINGS = ("inject_mode", "inject_header", "credential_format", "query_param_name", "path_pattern",
                   "key_id", "issuer_id", "preset", "account", "gmail_label", "rules", "app_id", "installation_id",
-                  "repositories", "permissions", "oauth2")
+                  "repositories", "permissions", "oauth2", "programs")
 
 
 async def edit_token(tid: str, body: dict) -> dict:
@@ -1594,6 +1598,8 @@ async def edit_token(tid: str, body: dict) -> dict:
     if "rules" not in body and old.get("rules") and old.get("service") == meta["service"] \
             and meta["service"] != "appstoreconnect":
         meta["rules"] = old["rules"]
+    if "programs" not in body and old.get("programs") and old.get("service") == meta["service"]:
+        meta["programs"] = old["programs"]
     private_write(TOKEN_POOL / tid, secret)
     private_write(TOKEN_POOL / f"{tid}.json", json.dumps(meta, indent=2) + "\n")
     users = [ws for ws in all_ws() if tid in load_policy(ws["WS_NAME"])["tokens"]]
@@ -1673,6 +1679,20 @@ async def token_traffic(tid: str, rules: dict | None) -> dict:
 
 def token_from_body(tid: str, body: dict, secret: str) -> tuple[dict, str]:
     """A token's metadata from the add / edit form, checked; and its value as stored."""
+    meta, secret = token_settings(tid, body, secret)
+    if programs := netpolicy.clean_programs(body.get("programs")):
+        if meta["service"] == "plain" or substituted(meta):
+            raise ValueError("Only these programs: not for this kind of token (" + (
+                "the agent has its value" if meta["service"] == "plain"
+                else "the proxy service swaps it, and can't tell which program sent the request") + ")")
+        if not (caps := netpolicy.nono_caps())["processes"]:
+            raise ValueError("Only these programs needs a nono with process rules (not in a release yet; "
+                             f"this host has {caps['version'] or 'none'} without them): see docs/process-rules.md")
+        meta["programs"] = programs
+    return meta, secret
+
+
+def token_settings(tid: str, body: dict, secret: str) -> tuple[dict, str]:
     service = str(body.get("service", ""))
     if service == "google":
         g = body.get("google", {}) or {}
@@ -2174,6 +2194,7 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
         net["listen_port"] = ports
         net["open_port"] += ports
     creds, capture, plain, subst_env, subst_hosts = {}, {}, {}, {}, []
+    proc_rules: list[dict] = []
     for tid in pol["tokens"]:
         meta = token_meta(tid)
         if meta["service"] == "plain":
@@ -2205,6 +2226,8 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
                               "timeout_secs": 20, "cache_ttl_secs": GITHUB_APP_TTL}
             if netpolicy.nono_caps()["rules"]:
                 creds[route]["phantom_format"] = "ghs_{}"
+        if meta.get("programs"):
+            proc_rules.append({"routes": [route], "processes": netpolicy.programs_to_nono(meta["programs"])})
         if (rules := meta.get("rules")) and rules["mode"] == "enforce":
             creds[route].pop("endpoint_rules", None)
             key, val = netpolicy.route_rules(rules, netpolicy.RULE_PRESETS.get(meta["service"]),
@@ -2245,6 +2268,11 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
         net["approval_backends"] = {"aio": {"type": "webhook", "url": f"unix://{approval_sock(name)}",
                                             "timeout_secs": APPROVAL_TIMEOUT}}
         net["approval_defaults"] = {"backend": "aio"}
+    if proc_rules:
+        # nono refuses these tokens' routes to other programs. The agent's own
+        # nono reads /proc itself (its children only); profile_text(proxy=True)
+        # points a container's or VM's nono proxy at the identity service.
+        net["process_policy"] = {"identity": {"source": "local", "scope": "descendants"}, "rules": proc_rules}
     env = {**plain, "SSH_AUTH_SOCK": str(agent_sock(name)),
            "GIT_SSH_COMMAND": f"ssh -F {st / 'ssh_config'}"}
     if telemetry:
@@ -2284,8 +2312,16 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
     return prof
 
 
-def profile_text(ws: dict[str, str]) -> str:
-    return json.dumps(render_profile(ws, load_policy(ws["WS_NAME"])), indent=2, sort_keys=True) + "\n"
+def profile_text(ws: dict[str, str], proxy: bool = False) -> str:
+    """The workspace's nono profile; proxy: for its container's or microVM's
+    standalone nono proxy, whose clients it can't see in /proc."""
+    prof = render_profile(ws, load_policy(ws["WS_NAME"]))
+    if proxy and (pp := prof["network"].get("process_policy")):
+        # A container's programs: the identity service looks them up in its
+        # namespaces. A microVM's run on another kernel: it answers nothing for
+        # them, so nono refuses the routes with program limits (fails closed).
+        pp["identity"] = {"source": "webhook", "url": f"unix://{IDENTITY_SOCK}", "timeout_ms": 2000}
+    return json.dumps(prof, indent=2, sort_keys=True) + "\n"
 
 
 def write_ssh_config(name: str):
@@ -2339,7 +2375,8 @@ RESTART_PROXY = "restart it (Host page → Restart proxy, or sudo systemctl rest
 def needs_new_nono(prof: dict) -> bool:
     """Whether the profile uses what nono only has from 0.82."""
     net = prof.get("network", {})
-    return bool(net.get("approval_backends") or any(isinstance(d, dict) for d in net.get("allow_domain", []))
+    return bool(net.get("approval_backends") or net.get("process_policy")
+                or any(isinstance(d, dict) for d in net.get("allow_domain", []))
                 or any(r.get("endpoint_policy") or r.get("phantom_format")
                        for r in net.get("custom_credentials", {}).values()))
 
@@ -2370,6 +2407,13 @@ async def preflight(ws: dict[str, str], prof: dict) -> list[str]:
         await sync_proxies(name)
         await asyncio.sleep(2)
     caps = netpolicy.nono_caps()
+    if net.get("process_policy") and not caps["processes"]:
+        problems.append("This workspace has tokens limited to some programs, which needs a nono with process "
+                        f"rules (this host has {caps['version'] or 'none'} without them): see docs/process-rules.md, "
+                        "or clear Only these programs on its tokens.")
+    if net.get("process_policy") and (is_microvm(ws) or container_filtered(name)) and not IDENTITY_SOCK.exists():
+        problems.append("The identity service isn't running, so the container's proxy would refuse every token "
+                        "limited to some programs: sudo systemctl enable --now agent-sandboxes-identity.")
     if needs_new_nono(prof) and not caps["rules"]:
         problems.append(f"This workspace's rules (path rules, Ask me, Deny rules on tokens, GitHub App tokens) need "
                         f"nono {caps['need']} or later, and this host has {caps['version'] or 'none'}: "
@@ -2475,14 +2519,21 @@ def enforced(meta: dict) -> bool:
 
 
 def rules_note(meta: dict) -> str:
-    """What the agent should know about a token's method/path rules."""
+    """What the agent should know about a token's method/path rules and programs."""
+    progs = ""
+    if meta.get("programs"):
+        names = ", ".join(f"`{p.removesuffix(' +')}`" + (" (and what it starts)" if p.endswith(" +") else "")
+                          for p in meta["programs"])
+        progs = (f" Only {names} can use it: the proxy refuses its host to any other program (403), so use those "
+                 "tools rather than curl or a script.")
     if not enforced(meta):
-        return ""
+        return progs
     r = meta["rules"]
     preset = netpolicy.RULE_PRESETS.get(meta["service"], {}).get(r.get("preset") or "")
     what = f" ({preset['label']})" if preset else ""
     return (f" Only some calls are allowed with it{what}; others get 403 from the proxy. A 403 like that "
-            "is the sandbox's rule, not the service's: don't retry it another way, tell the user what you needed.")
+            "is the sandbox's rule, not the service's: don't retry it another way, tell the user what you needed."
+            + progs)
 
 
 def placement(meta: dict) -> str:
@@ -5251,7 +5302,7 @@ def write_container_files(ws: dict[str, str]) -> bool:
         # The proxy service runs the VM's nono proxy with these; no container
         container_ca(name)
         container_password(name)
-        write_if_changed(container_profile_path(name), profile_text(ws))
+        write_if_changed(container_profile_path(name), profile_text(ws, proxy=True))
         return False
     if pol["network"]["container"] != "filtered":
         for p in (container_override_path(name), container_env_path(name), container_profile_path(name),
@@ -5268,7 +5319,7 @@ def write_container_files(ws: dict[str, str]) -> bool:
         p.chmod(0o644)       # public; read by the container's root and Chromium
     write_if_changed(container_env_path(name), container_env_text(ws, pol))
     write_if_changed(container_override_path(name), container_override_text(ws))
-    write_if_changed(container_profile_path(name), profile_text(ws))
+    write_if_changed(container_profile_path(name), profile_text(ws, proxy=True))
     return True
 
 

@@ -788,6 +788,13 @@
                 <div id="tok-traffic"></div>
               </div>
             </div>
+            <div id="tok-programs" class="tok-rules" hidden>
+              <h3>Only these programs <span class="muted">(optional)</span></h3>
+              <p class="hint" id="tok-programs-nono" hidden>Needs a nono with process rules, not in a release yet: see <code>docs/process-rules.md</code>.</p>
+              <label>Fill in <select id="tok-programs-preset"></select></label>
+              <textarea name="programs" rows="3" spellcheck="false" placeholder="/usr/bin/gh&#10;/usr/lib/git-core/git-remote-https" aria-label="Only these programs"></textarea>
+              <p class="hint">One executable per line, as its own system names it (the real file, not a symlink: <code>python3</code> is <code>/usr/bin/python3.12</code>). <code>*</code> matches within one path segment; <code>&nbsp;+</code> after a path also lets what it starts through (for git that includes hooks, which can be any script). nono refuses this token's host to every other program, with 403, so nothing else in the workspace reaches that host through its proxy while the token is ticked. The agent's nono checks its own processes; the AIO container's proxy asks the identity service (<code>agent-sandboxes-identity</code>). Not in microVMs: they refuse the token.</p>
+            </div>
             <p class="hint" id="tok-edit-hint" hidden>The stored value is never shown. Leave it blank to keep it, or enter a new one to replace it. Workspaces that have this token get the change in their proxies at once, and in Claude when it next starts.</p>
             <div class="row"><button class="btn primary" type="submit" data-submit>Add</button>
               <button class="btn ghost" type="button" data-cancel>Cancel</button></div>

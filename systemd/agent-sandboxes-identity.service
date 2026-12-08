@@ -1,0 +1,49 @@
+# System unit: tells a workspace container's nono proxy which program in the
+# container opened a connection (nono's process-identity webhook; only used
+# by profiles with network.process_policy, which needs a nono with that
+# feature: docs/process-rules.md).
+# Root, but only to read other users' /proc entries: no other capabilities,
+# no network, a read-only system. Its socket is the proxy user's group's only.
+# Install: bin/install-host / bin/update-host (rendered for this host's user).
+[Unit]
+Description=Agent Sandboxes process identity (which container program opened a proxy connection)
+Documentation=file:///home/metahertz/agent-sandboxes/docs/process-rules.md
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=metahertz
+ExecStart=/usr/bin/python3 -I /home/metahertz/agent-sandboxes/ui/identityd.py --socket /run/agent-sandboxes-identity/identity.sock
+Environment=PYTHONUNBUFFERED=1
+RuntimeDirectory=agent-sandboxes-identity
+RuntimeDirectoryMode=0750
+Restart=always
+RestartSec=2
+
+# /proc/<pid>/fd and /proc/<pid>/exe of the containers' processes, and
+# nothing else.
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

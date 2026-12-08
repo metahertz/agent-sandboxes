@@ -2085,6 +2085,7 @@ function editToken(t) {
   f.rules_ask.value = (r.ask || []).join("\n");
   f.rules_deny.value = (r.deny || []).join("\n");
   tokRulesPresets(t.service, r.preset || "");
+  f.programs.value = (st.programs || []).join("\n");
   if (t.service === "google") {
     // the account's presets and labels load first
     showGoogleFields(true).then(() => {
@@ -2128,6 +2129,7 @@ function tokServiceChanged() {
   if (ghapp) $("#add-tokens").elements.secret.required = false;
   if (!poolEditing.tokens) tokRulesPresets(v, "");
   tokRulesChanged();
+  tokProgramsChanged();
   $("#add-tokens").elements.secret.required = !asc && !google && !ghapp && !poolEditing.tokens;
   tokModeChanged();
 }
@@ -2151,6 +2153,27 @@ $("#tok-mode").addEventListener("change", tokModeChanged);
 const NO_RULES_UI = new Set(["plain", "google", "appstoreconnect"]);   // App Store Connect: its Access preset
 const SUBST = new Set(["discord", "slack-bot", "slack-app"]);           // checked by the proxy service, not nono
 let rulesTimer = null, rulesSeq = 0;
+const NO_PROGRAMS_UI = new Set(["plain", ...SUBST]);    // no nono route to limit
+
+// ---- "Only these programs": nono's process rules on the token's route
+function tokProgramsChanged() {
+  const service = $("#tok-service").value, f = $("#add-tokens").elements;
+  const shown = !NO_PROGRAMS_UI.has(service);
+  $("#tok-programs").hidden = !shown;
+  if (!shown) return;
+  const caps = poolData?.nono || {}, ps = (poolData?.programPresets || {})[service] || {};
+  const sel = $("#tok-programs-preset");
+  sel.replaceChildren(el("option", { value: "", textContent: "A preset…" }),
+    ...Object.entries(ps).map(([k, p]) => el("option", { value: k, textContent: p.label })));
+  sel.closest("label").hidden = !Object.keys(ps).length || !caps.processes;
+  $("#tok-programs-nono").hidden = !!caps.processes;
+  f.programs.disabled = !caps.processes && !f.programs.value.trim();
+}
+$("#tok-programs-preset").addEventListener("change", (ev) => {
+  const p = ((poolData?.programPresets || {})[$("#tok-service").value] || {})[ev.target.value];
+  if (p) $("#add-tokens").elements.programs.value = p.programs.join("\n");
+  ev.target.value = "";
+});
 
 function tokRulesPresets(service, value) {
   const sel = $("#tok-rules-preset"), ps = (poolData?.rulePresets || {})[service] || {};
@@ -2297,7 +2320,8 @@ $("#add-tokens").addEventListener("submit", (ev) => {
     custom: service === "custom" ? { upstream: f.upstream.value.trim(), env_var: f.env_var.value.trim(), mode: f.mode.value,
       header: f.header.value.trim(), format: f.format.value.trim(), param: f.param.value.trim(), path: f.path.value.trim(),
       token_url: f.token_url.value.trim(), client_id: f.client_id.value.trim(), scope: f.scope.value.trim() } : undefined,
-    rules: NO_RULES_UI.has(service) ? undefined : tokRulesBody() },
+    rules: NO_RULES_UI.has(service) ? undefined : tokRulesBody(),
+    programs: NO_PROGRAMS_UI.has(service) || f.programs.disabled ? undefined : f.programs.value },
     poolEditing.tokens);
 });
 

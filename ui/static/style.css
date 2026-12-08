@@ -413,6 +413,7 @@ body.no-hermes .hermes-feature { display: none !important; }
 .tok-rules { border-top: 1px solid var(--line, #8883); margin-top: 12px; padding-top: 8px; }
 .tok-rules h3 { margin: 4px 0 8px; }
 .tok-rules .radios label { font-weight: 400; }
+#tok-programs textarea { display: block; width: 100%; box-sizing: border-box; font-family: var(--mono, monospace); }
 .matrix.traffic td.acts { white-space: nowrap; text-align: right; }
 .matrix.traffic td.acts .btn { padding: 2px 8px; }
 .matrix.traffic tr.would-deny td:first-child { text-decoration: line-through; text-decoration-color: var(--bad, #c33); }

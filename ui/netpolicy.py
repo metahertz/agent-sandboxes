@@ -42,11 +42,27 @@ def nono_version() -> tuple[int, int, int] | None:
     return v
 
 
+def nono_processes() -> bool:
+    """Whether the installed nono knows network.process_policy (not in a
+    release yet: a build with docs/process-rules.md's patch). Its profile
+    schema says so; looked up with the version."""
+    if _nono.get("p_at", 0) > time.time() - 60:
+        return _nono["p"]
+    ok = False
+    try:
+        out = subprocess.run(["nono", "profile", "schema"], capture_output=True, text=True, timeout=10).stdout
+        ok = '"process_policy"' in out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _nono.update(p_at=time.time(), p=ok)
+    return ok
+
+
 def nono_caps() -> dict:
     v = nono_version()
     ok = bool(v and v >= NONO_RULES)
     return {"version": ".".join(map(str, v)) if v else "", "rules": ok, "approvals": ok,
-            "need": ".".join(map(str, NONO_RULES))}
+            "processes": ok and nono_processes(), "need": ".".join(map(str, NONO_RULES))}
 
 
 # ----------------------------------------------------------------- rules
@@ -115,6 +131,54 @@ RULE_PRESETS: dict[str, dict[str, dict]] = {
 }
 
 RULE_PRESETS["github-app"] = RULE_PRESETS["github"]
+
+
+# ----------------------------------------------------------------- programs
+# "Only these programs" on a token: nono refuses its route to any other
+# program (network.process_policy). Paths as the program's own system sees
+# them: the host's for the agent, the container's for the AIO container. Git
+# reaches HTTPS through its helpers, which are listed rather than "git and
+# everything it starts" (that would include hooks, which can be any script).
+
+_GIT = ["/usr/bin/git", "/usr/lib/git-core/git-remote-http", "/usr/lib/git-core/git-remote-https"]
+PROGRAM_PRESETS: dict[str, dict[str, dict]] = {
+    "github": {"gh-git": {"label": "gh and git", "programs": ["/usr/bin/gh", *_GIT]}},
+    "gitlab": {"glab-git": {"label": "glab and git", "programs": ["/usr/bin/glab", *_GIT]}},
+}
+PROGRAM_PRESETS["github-app"] = PROGRAM_PRESETS["github"]
+MAX_PROGRAMS = 30
+PROGRAM_RE = re.compile(r"^/[^\s\x00-\x1f\\]{1,299}$")
+
+
+def clean_programs(v) -> list[str]:
+    """'Only these programs' from the form: absolute paths or globs (* within a
+    path segment), one per line; a trailing ' +' also allows what that
+    program starts."""
+    if not v:
+        return []
+    lines = v.splitlines() if isinstance(v, str) else v
+    if not isinstance(lines, list):
+        raise ValueError("Only these programs: one path per line")
+    out: list[str] = []
+    for line in lines:
+        line = " ".join(str(line).split("#", 1)[0].split())
+        if not line:
+            continue
+        path, plus = (line[:-2].rstrip(), True) if line.endswith(" +") else (line, False)
+        if not PROGRAM_RE.match(path) or "/../" in path + "/" or "//" in path:
+            raise ValueError(f"Only these programs: {line!r}: an absolute path like /usr/bin/gh "
+                             "(* matches within one path segment; ' +' after it also allows what it starts)")
+        x = path + (" +" if plus else "")
+        if x not in out:
+            out.append(x)
+    if len(out) > MAX_PROGRAMS:
+        raise ValueError(f"Only these programs: at most {MAX_PROGRAMS}")
+    return out
+
+
+def programs_to_nono(programs: list[str]) -> list:
+    """nono's matchers: a path, or {path, descendants} for 'path +'."""
+    return [{"path": p[:-2], "descendants": True} if p.endswith(" +") else p for p in programs]
 
 
 def parse_rule(line: str) -> tuple[str, str]:
@@ -466,11 +530,15 @@ LOG_LINE = re.compile(r"^(\d{4}-\d\d-\d\dT\S+Z)\s+(TRACE|DEBUG|INFO|WARN|ERROR|A
 # nono 0.80 writes key="value" fields after the message, 0.81 key=value in it (reason may
 # have spaces): a value runs to the next of these keys
 LOG_KEY = re.compile(r"\s(mode|host|port|method|decision|reason|denial_category|target|path|status|"
-                     r"endpoint_policy_action|endpoint_policy_rule|route_id|credential|action)=")
+                     r"endpoint_policy_action|endpoint_policy_rule|route_id|credential|action|pid|exe|rules)=")
 LOG_EVENTS = {"proxy request allowed": "allow", "proxy request denied": "deny",
               "l7 proxy response": "allow", "l7 endpoint policy decision": None}   # None: its decision=
+# A nono with process rules also logs "proxy request process" (host, pid, exe,
+# decision) for each connection; not a request of its own, so not counted. Its
+# refusals come as "proxy request denied ... denial_category=process_denied",
+# with the program in the reason.
 RECORD_KEYS = ("mode", "port", "method", "path", "status", "reason", "endpoint_policy_action",
-               "endpoint_policy_rule", "route_id", "credential")
+               "endpoint_policy_rule", "route_id", "credential", "pid", "exe")
 
 
 def unquote(v: str) -> str:

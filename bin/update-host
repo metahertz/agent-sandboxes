@@ -55,15 +55,23 @@ changed() { (( all )) || ! git diff --quiet "$old" "$new" -- "$@"; }
 # System units: reinstall the ones that differ from the installed copies
 reload=0
 # (rendered for this host's user and clone: bin/render-host-file)
-for u in agent-sandboxes-ui agent-sandboxes-proxy; do
-  if [[ -f /etc/systemd/system/$u.service ]] && \
-      ! bin/render-host-file "systemd/$u.service" | cmp -s - "/etc/systemd/system/$u.service"; then
+for u in agent-sandboxes-ui agent-sandboxes-proxy agent-sandboxes-identity; do
+  if [[ ! -f /etc/systemd/system/$u.service && $u == agent-sandboxes-identity ]] || \
+      { [[ -f /etc/systemd/system/$u.service ]] && \
+        ! bin/render-host-file "systemd/$u.service" | cmp -s - "/etc/systemd/system/$u.service"; }; then
     say "Installing systemd/$u.service"
     bin/render-host-file "systemd/$u.service" | sudo tee "/etc/systemd/system/$u.service" >/dev/null
     reload=1
   fi
 done
 (( reload )) && sudo systemctl daemon-reload
+# Which container program opened a proxy connection (process rules; added later than the others)
+if ! systemctl is-enabled -q agent-sandboxes-identity 2>/dev/null; then
+  say "Starting the identity service (agent-sandboxes-identity)"
+  sudo systemctl enable --now agent-sandboxes-identity
+elif changed ui/identityd.py systemd/agent-sandboxes-identity.service; then
+  sudo systemctl restart agent-sandboxes-identity
+fi
 
 # The web UI's PAM service (password sign-in)
 if ! cmp -s pam.d/agent-sandboxes /etc/pam.d/agent-sandboxes; then
@@ -155,7 +163,7 @@ if changed microvm/ bin/microvm-image libexec/ssh-proxy-connect; then
   note "The microVM guest changed: bin/microvm-image rebuilds the base image (new VMs only)."
 fi
 
-if changed ui/proxyd.py ui/common.py ui/gbroker.py ui/builds.py systemd/agent-sandboxes-proxy.service; then
+if changed ui/proxyd.py ui/common.py ui/gbroker.py ui/builds.py ui/netpolicy.py systemd/agent-sandboxes-proxy.service; then
   say "Restarting the proxy service (open sandbox connections drop; requests in flight retry)"
   sudo systemctl restart agent-sandboxes-proxy
 fi

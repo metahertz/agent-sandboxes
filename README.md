@@ -83,6 +83,8 @@ flowchart LR
 | `ui/netpolicy.py` | Network rules: method/path rules and presets, as nono evaluates them; nono's settings for them; the warnings on edits that widen access; reading nono's logs |
 | `nono.lock`, `bin/install-nono` | The nono release this host runs (pinned, checksum-checked); `install-host` installs it, `update-host` upgrades to it |
 | `bin/github-app-token` | GitHub App installation tokens for nono's proxy (from the App's key, outside the sandbox) |
+| `ui/identityd.py`, `systemd/agent-sandboxes-identity.service` | Which program in a workspace's container opened a connection to its proxy (root, with only `/proc` access): for tokens limited to some programs |
+| `bin/build-nono`, `nono/patches/` | nono built from source, nono.lock's tag plus this repo's patches (process rules, not in a release yet): `docs/process-rules.md` |
 | `$XDG_RUNTIME_DIR/agent-sandboxes/approvals/<name>.sock` ✱, `ui/approvals.log` ✱ | Live approvals: nono's webhook, served by the proxy service; every request asked about and its answer |
 | `bin/sandbox-ui` | UI launcher (systemd `ExecStart`) |
 | `bin/sandbox-ui-cert` | Private, name-constrained CA + server cert in `ui/tls/` |
@@ -465,6 +467,16 @@ runs in a VM of its own, as `dev` with passwordless sudo and Docker, in `/projec
   - The key never enters a sandbox. `$GITHUB_TOKEN` is a `ghs_…`-shaped placeholder
     (nono's `phantom_format`), so `gh` accepts it.
   - GitHub's rule presets apply (below).
+- **Only these programs** (*Edit* on a token; needs a nono built with
+  `bin/build-nono --install`, [docs/process-rules.md](docs/process-rules.md)): nono
+  refuses the token's host to any program not listed, e.g. only `gh` and git's
+  HTTPS helpers for a GitHub token, not `curl` or a script.
+  - **The agent's sandbox:** nono looks its own processes up in `/proc`.
+  - **The AIO container:** its proxy asks the identity service
+    (`agent-sandboxes-identity`).
+  - **microVMs:** they refuse such a token, since nothing outside the VM can
+    vouch for a program in it.
+  - **Not for:** plain values or Discord/Slack tokens.
 - **Rules: which calls a token may make** (*Edit* on a token, *Rules*; not plain values,
   Google grants, or App Store Connect keys, which have their *Access* preset):
   - **Off**, **Audit** (nothing is blocked; you see what would be), or **Enforce**.

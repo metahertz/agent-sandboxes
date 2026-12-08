@@ -8,6 +8,17 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=../nono.lock
 source "$ROOT/nono.lock"
 want=${NONO_TAG#v}
+# A build from source (bin/build-nono --install) comes first on PATH: keep it
+# while it's of this tag, and say so when the lock has moved past it.
+if [[ -x /usr/local/bin/nono && -f /usr/local/bin/nono.built ]]; then
+  built=$(cut -d' ' -f1 /usr/local/bin/nono.built)
+  if [[ $built == "$NONO_TAG" ]]; then
+    echo "nono ${want} (built from source with nono/patches: /usr/local/bin/nono)"
+    exit 0
+  fi
+  echo "warning: /usr/local/bin/nono was built from $built, not $NONO_TAG; it comes first on PATH." >&2
+  echo "         Rebuild it (bin/build-nono --install) or remove it (bin/build-nono --remove)." >&2
+fi
 have=$(nono --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
 if [[ $have == "$want" ]]; then
   echo "nono $have (pinned)"
