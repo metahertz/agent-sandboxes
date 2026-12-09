@@ -1098,6 +1098,7 @@
           <div class="card-head"><h2>HTTPS certificate</h2>
             <a class="btn" href="/ca.crt" download="agent-sandboxes-ca.crt">Download CA certificate</a></div>
           <p class="hint">This UI and the local Grafana use a certificate from this host's own CA. Add it to your browser's or system's trusted roots to stop the warnings. Before trusting it, check its SHA-256 fingerprint: <code id="ca-fp"></code></p>
+          <p class="hint warn-text" id="ca-new" hidden></p>
         </section>
 
         <section class="card">

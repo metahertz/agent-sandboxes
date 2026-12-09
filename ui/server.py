@@ -3796,7 +3796,8 @@ async def monitoring_status() -> dict:
         age = None
     return {"configured": MONITORING_ENV.is_file(), "services": services, "exporterAge": age,
             "settings": monitoring_settings(), "telemetry": telemetry_enabled(),
-            "caFingerprint": CA_FINGERPRINT}
+            "caFingerprint": CA_FINGERPRINT,
+            "caMade": int((TLS_DIR / "ca.crt").stat().st_mtime) if CA_FINGERPRINT and (TLS_DIR / "ca.crt").is_file() else 0}
 
 
 # --------------------------------------------------------------- Apple builds
@@ -5457,19 +5458,26 @@ def container_env_path(name: str) -> Path:
     return WS_ROOT / f"{name}.container.env"
 
 
+CA_CHECKED: set[str] = set()     # container CAs checked against the key policy since start
+
+
 def container_ca(name: str) -> tuple[Path, Path]:
     """The workspace's persistent CA for its container proxy's TLS interception
     (token routes at their real HTTPS URL). Key stays in secrets/; the
     container only gets the certificate."""
     crt, key = container_ca_paths(name)
+    if crt.is_file() and key.is_file() and name not in CA_CHECKED:
+        CA_CHECKED.add(name)
+        if not keypolicy.tls_ok(key):           # made before the key policy (P-256): made again
+            crt.unlink()
     if not (crt.is_file() and key.is_file()):
         CONTAINER_PROXY_SECRETS.mkdir(mode=0o700, parents=True, exist_ok=True)
         old = os.umask(0o077)
         try:
-            subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+            subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", f"ec_paramgen_curve:{keypolicy.TLS_CURVE}",
                             "-out", str(key)], check=True, capture_output=True)
             subprocess.run(["openssl", "req", "-x509", "-new", "-key", str(key), "-out", str(crt), "-days", "3650",
-                            "-subj", f"/CN=agent-sandboxes {name} container proxy CA",
+                            keypolicy.TLS_DIGEST, "-subj", f"/CN=agent-sandboxes {name} container proxy CA",
                             "-addext", "basicConstraints=critical,CA:TRUE",
                             "-addext", "keyUsage=critical,keyCertSign,cRLSign"], check=True, capture_output=True)
         finally:
@@ -5916,6 +5924,7 @@ def drop_ambient_caps():
 def make_tls_context() -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_ecdh_curve(keypolicy.TLS_GROUP)      # the key policy: P-384 key exchange, no X25519 / P-256
     ctx.load_cert_chain(TLS_DIR / "server.crt", TLS_DIR / "server.key")
     return ctx
 

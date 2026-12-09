@@ -55,6 +55,7 @@ from common import CONTAINER_PROXY_SECRETS, substitution_tokens, substitutions  
 from common import APPROVALS, APPROVAL_TIMEOUT, ROOT, approval_sock  # noqa: E402
 from common import claude_endpoint  # noqa: E402
 import netpolicy  # noqa: E402
+import keypolicy  # noqa: E402
 import gbroker  # noqa: E402
 import builds  # noqa: E402
 
@@ -189,7 +190,7 @@ async def handle_egress(reader, w, name: str):
 # (the placeholder is as long as the token, so no frame or body changes size).
 # The server's frames pass through untouched.
 
-leaf_contexts: dict[tuple[str, str], tuple[float, ssl.SSLContext]] = {}
+leaf_contexts: dict[tuple[str, str], tuple[float, ssl.SSLContext, float]] = {}
 MAX_WS_FRAME = 16 << 20
 
 
@@ -197,29 +198,33 @@ def leaf_context(name: str, host: str) -> ssl.SSLContext:
     """A server context with a certificate for host, from the workspace's CA
     (made at most once a day per host and kept in memory)."""
     key = (name, host)
-    if (hit := leaf_contexts.get(key)) and hit[0] > time.time():
-        return hit[1]
     ca_crt, ca_key = container_ca_paths(name)
+    ca_made = ca_crt.stat().st_mtime if ca_crt.is_file() else 0
+    if (hit := leaf_contexts.get(key)) and hit[0] > time.time() and hit[2] == ca_made:
+        return hit[1]
     d = CONTAINER_PROXY_SECRETS / f"{name}.leaf"
     d.mkdir(mode=0o700, exist_ok=True)
     crt, lkey, conf = d / f"{host}.crt", d / f"{host}.key", d / f"{host}.cnf"
-    if not crt.is_file() or time.time() - crt.stat().st_mtime > 7 * 86400:
+    # remade weekly, when the CA is newer, or when it's below the key policy (P-384 / SHA-384)
+    if not crt.is_file() or time.time() - crt.stat().st_mtime > 7 * 86400 or crt.stat().st_mtime < ca_made \
+            or not keypolicy.tls_ok(lkey):
         conf.write_text(f"subjectAltName=DNS:{host}\nbasicConstraints=CA:FALSE\n"
                         "keyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n")
         old = os.umask(0o077)
         try:
-            subprocess.run(["openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            subprocess.run(["openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", f"ec_paramgen_curve:{keypolicy.TLS_CURVE}",
                             "-nodes", "-keyout", str(lkey), "-subj", f"/CN={host}", "-out", str(d / f"{host}.csr")],
                            check=True, capture_output=True, timeout=30)
             subprocess.run(["openssl", "x509", "-req", "-in", str(d / f"{host}.csr"), "-CA", str(ca_crt),
-                            "-CAkey", str(ca_key), "-CAcreateserial", "-days", "30", "-sha256",
+                            "-CAkey", str(ca_key), "-CAcreateserial", "-days", "30", keypolicy.TLS_DIGEST,
                             "-extfile", str(conf), "-out", str(crt)], check=True, capture_output=True, timeout=30)
         finally:
             os.umask(old)
     ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ctx.set_ecdh_curve(keypolicy.TLS_GROUP)
     ctx.load_cert_chain(crt, lkey)
     ctx.set_alpn_protocols(["http/1.1"])
-    leaf_contexts[key] = (time.time() + 86400, ctx)
+    leaf_contexts[key] = (time.time() + 86400, ctx, ca_made)
     return ctx
 
 
