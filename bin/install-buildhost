@@ -5,24 +5,30 @@
 #   bin/install-buildhost                 on the agent-sandboxes host itself
 #                                         (the usual case): also gives the web
 #                                         UI its key and points it here
-#   bin/install-buildhost --ui-key 'ssh-ed25519 AAAA…'
+#   bin/install-buildhost --ui-key 'ssh-rsa AAAA…'
 #                                         on another Linux host, with the key
 #                                         the UI shows (Build workers → Apple builds);
 #                                         then set this host in the UI
 #
-# Options: --user NAME (default aiogit), --home DIR (default /var/lib/NAME).
+# Options: --user NAME (default aiogit), --home DIR (default /var/lib/NAME),
+# --rsa-host-key (make this host's sshd RSA host key 4096-bit if it's smaller:
+# the key policy's ssh clients only accept RSA host keys; its other host keys
+# stay for other clients).
 # Needs sudo and an ssh server. Run it again to update aio-buildd.
+#
+# Keys follow the key policy (ui/keypolicy.py): RSA-4096, rsa-sha2-512.
 set -euo pipefail
 
 ROOT="${AIO_ROOT:-$HOME/agent-sandboxes}"
 SRC="$(cd "$(dirname "$0")/.." && pwd)/buildhost/aio-buildd"
-GUSER=aiogit; GHOME=""; UIKEY=""; LOCAL=1
+GUSER=aiogit; GHOME=""; UIKEY=""; LOCAL=1; RSAHOST=0
 while (($#)); do
   case $1 in
     --ui-key) UIKEY=$2; LOCAL=0; shift 2 ;;
     --user) GUSER=$2; shift 2 ;;
     --home) GHOME=$2; shift 2 ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    --rsa-host-key) RSAHOST=1; shift ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -57,11 +63,39 @@ sudo -u "$GUSER" -H "$BIN" init
 if (( LOCAL )); then
   KEYDIR="$ROOT/secrets/builds"
   mkdir -p "$KEYDIR"; chmod 700 "$ROOT/secrets" "$KEYDIR"
-  [[ -f $KEYDIR/ui_ed25519 ]] || ssh-keygen -q -t ed25519 -N "" -C agent-sandboxes-ui -f "$KEYDIR/ui_ed25519"
-  UIKEY=$(cat "$KEYDIR/ui_ed25519.pub")
+  # RSA-4096 (the key policy); an older Ed25519 key is replaced here, as the ui role's only key
+  [[ -f $KEYDIR/ui_key ]] || ssh-keygen -q -t rsa -b 4096 -N "" -C agent-sandboxes-ui -f "$KEYDIR/ui_key"
+  UIKEY=$(cat "$KEYDIR/ui_key.pub")
 fi
 say "Giving the web UI's key the ui role"
 sudo -u "$GUSER" -H "$BIN" ui-key "$UIKEY"
+
+if (( LOCAL )) && [[ -f $KEYDIR/ui_ed25519 ]]; then
+  rm -f "$KEYDIR/ui_ed25519" "$KEYDIR/ui_ed25519.pub"
+  note "The web UI's old Ed25519 key is gone; it uses its RSA-4096 key from now on"
+fi
+
+if (( RSAHOST )); then
+  hk=/etc/ssh/ssh_host_rsa_key
+  bits=$(sudo ssh-keygen -l -f "$hk.pub" 2>/dev/null | awk '{print $1}')
+  if [[ ${bits:-0} -lt 4096 ]]; then
+    say "This host's RSA host key is ${bits:-missing}-bit: making a 4096-bit one (the key policy)"
+    [[ -n ${bits:-} ]] && note "old: $(sudo ssh-keygen -l -f "$hk.pub")"
+    sudo rm -f "$hk" "$hk.pub"
+    sudo ssh-keygen -q -t rsa -b 4096 -N "" -C "$(hostname)" -f "$hk"
+    note "new: $(sudo ssh-keygen -l -f "$hk.pub")"
+    note "ssh clients that pinned this host's old RSA key will warn once (most pin its Ed25519 key, unchanged)"
+    sudo systemctl reload ssh 2>/dev/null || sudo systemctl reload sshd
+    if (( LOCAL )) && [[ -s $KEYDIR/known_hosts ]]; then       # the web UI's pin for this build host
+      port=$(sudo sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}'); port=${port:-22}
+      ssh-keyscan -p "$port" -T 5 -t rsa 127.0.0.1 2>/dev/null > "$KEYDIR/known_hosts.new" && [[ -s $KEYDIR/known_hosts.new ]] \
+        && mv "$KEYDIR/known_hosts.new" "$KEYDIR/known_hosts" && chmod 600 "$KEYDIR/known_hosts"
+      note "Macs pinned the old key: install them again with the command on the Build workers page"
+    fi
+  else
+    say "This host's RSA host key is already $bits-bit"
+  fi
+fi
 
 if allow=$(sudo sshd -T 2>/dev/null | awk '$1=="allowusers"{ $1=""; print }') && [[ -n $allow ]] && \
     [[ " $allow " != *" $GUSER "* ]]; then
@@ -74,10 +108,11 @@ if (( LOCAL )); then
     say "Keeping the web UI's build host setting ($(cat "$KEYDIR/config.json"))"
   else
     say "Pointing the web UI at $GUSER@127.0.0.1:$port"
-    ssh-keyscan -p "$port" -T 5 127.0.0.1 2>/dev/null > "$KEYDIR/known_hosts" || true
+    ssh-keyscan -p "$port" -T 5 -t rsa 127.0.0.1 2>/dev/null > "$KEYDIR/known_hosts" || true
     printf '{"host": "%s@127.0.0.1", "port": %s}\n' "$GUSER" "$port" > "$KEYDIR/config.json"
     chmod 600 "$KEYDIR/config.json" "$KEYDIR/known_hosts"
-    if out=$(ssh -F /dev/null -i "$KEYDIR/ui_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes \
+    if out=$(ssh -F /dev/null -i "$KEYDIR/ui_key" -o IdentitiesOnly=yes -o BatchMode=yes \
+        -o HostKeyAlgorithms=rsa-sha2-512 -o PubkeyAcceptedAlgorithms=rsa-sha2-512 \
         -o UserKnownHostsFile="$KEYDIR/known_hosts" -p "$port" "$GUSER@127.0.0.1" version 2>&1); then
       say "Connected: $out"
     else

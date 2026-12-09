@@ -16,7 +16,8 @@ Keys and what each may do:
       status, watch, log, result, file, cancel, abandon, workers,
       add-worker, remove-worker, seal (an export job's keys, sealed for the
       workers, before its tag), jump-cert (a worker's certificate for the
-      sharing relay's VPS, signed by the UI)
+      sharing relay's VPS, signed by the UI), ui-key-replace (its own key
+      for a new one, on stdin)
   restrict,command="aio-buildd shell worker <name>" a Mac build worker
       fetch any repo; push only refs/results/<id> of a job it claimed
       next (claim the oldest queued job), progress, heartbeat, artifact,
@@ -668,7 +669,9 @@ def cmd_add_worker(name: str):
         die("worker names: lowercase letters, digits and -")
     key = " ".join(sys.stdin.read(16384).split()[:2])
     if not PUBKEY_RE.match(key):
-        die("that isn't an ssh public key (ssh-ed25519 AAAA…)")
+        die("that isn't an ssh public key (ssh-rsa AAAA…)")
+    if not key_policy_ok(key):
+        die("the key policy needs an RSA-4096 key: install the worker again with the current install-worker")
     marker = f" shell worker {name}\" "
     lines = [x for x in key_lines() if marker not in x]
     if any(key in x for x in lines):
@@ -687,6 +690,27 @@ def cmd_remove_worker(name: str):
     (STATE / "workers" / f"{name}.seal.json").unlink(missing_ok=True)
     (STATE / "workers" / f"{name}.jumpcert").unlink(missing_ok=True)
     bump()
+    emit({"ok": True})
+
+
+def key_policy_ok(key: str) -> bool:
+    """agent-sandboxes' key policy (ui/keypolicy.py): RSA-4096 or ECDSA P-384/P-521."""
+    kind = key.split()[0]
+    if kind in ("ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"):
+        return True
+    if kind != "ssh-rsa":
+        return False
+    p = subprocess.run(["ssh-keygen", "-l", "-f", "/dev/stdin"], input=key.encode(), capture_output=True)
+    return p.returncode == 0 and int(p.stdout.split()[0] or 0) >= 4096
+
+
+def cmd_ui_key_replace():
+    """The UI's key, swapped for a new one by the UI itself (over the old key)."""
+    key = " ".join(sys.stdin.read(16384).split()[:2])
+    if not PUBKEY_RE.match(key) or not key_policy_ok(key):
+        die("that isn't an RSA-4096 (or ECDSA P-384/P-521) ssh public key")
+    lines = [x for x in key_lines() if " shell ui\" " not in x]
+    write_keys([f'restrict,command="{SELF} shell ui" {key} aio-ui'] + lines)
     emit({"ok": True})
 
 
@@ -726,7 +750,8 @@ UI_CMDS = {"status": (0, lambda: emit(status())), "watch": (0, cmd_watch), "log"
            "cancel": (2, lambda ws, j: flag("cancel", ws, j)), "abandon": (2, lambda ws, j: flag("abandon", ws, j)),
            "workers": (0, lambda: emit({"workers": workers_state()})), "worker-keys": (0, cmd_worker_keys),
            "add-worker": (1, cmd_add_worker), "remove-worker": (1, cmd_remove_worker),
-           "seal": (2, cmd_seal_put), "jump-cert": (1, cmd_jump_cert_put), "version": (0, lambda: emit({"version": file_version()}))}
+           "seal": (2, cmd_seal_put), "jump-cert": (1, cmd_jump_cert_put),
+           "ui-key-replace": (0, cmd_ui_key_replace), "version": (0, lambda: emit({"version": file_version()}))}
 WORKER_CMDS = {"next": (0, cmd_next), "progress": (2, cmd_progress), "heartbeat": (0, cmd_heartbeat),
                "artifact": (3, cmd_artifact), "seal": (2, cmd_seal_get), "source": (2, cmd_source),
                "seal-key": (0, cmd_seal_key), "jump-cert": (0, cmd_jump_cert_get)}

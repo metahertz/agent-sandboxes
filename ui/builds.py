@@ -37,7 +37,8 @@ from common import RUNTIME, SECRETS
 
 BUILDS_DIR = SECRETS / "builds"
 CONFIG_FILE = BUILDS_DIR / "config.json"
-UI_KEY = BUILDS_DIR / "ui_ed25519"
+UI_KEY = BUILDS_DIR / "ui_key"              # RSA-4096 (the key policy)
+OLD_UI_KEY = BUILDS_DIR / "ui_ed25519"      # before it: used until the build host has the new key
 KNOWN_HOSTS = BUILDS_DIR / "known_hosts"
 MCP_KEYS = BUILDS_DIR / "mcp"               # one per workspace with builds on: what nono injects
 WORKER_KEYS = BUILDS_DIR / "workers.json"   # {name: ssh public key}, as added here: vouches for seal keys
@@ -164,10 +165,14 @@ def save_config(host: str, port: int, remote: bool | None = None):
 
 
 async def ensure_key() -> str:
+    """This host's key for the build host (made once, RSA-4096). An older
+    Ed25519 key stays in use until rotate_key() has handed the build host the
+    new one."""
+    import keypolicy
     BUILDS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not UI_KEY.is_file():
         p = await asyncio.create_subprocess_exec(
-            "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "agent-sandboxes-ui", "-f", str(UI_KEY),
+            "ssh-keygen", "-q", *keypolicy.SSH_KEYGEN, "-N", "", "-C", "agent-sandboxes-ui", "-f", str(UI_KEY),
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         await p.wait()
     try:
@@ -176,16 +181,42 @@ async def ensure_key() -> str:
         return ""
 
 
+def active_key() -> Path:
+    return OLD_UI_KEY if OLD_UI_KEY.is_file() else UI_KEY
+
+
+async def rotate_key() -> str:
+    """While the old key is still in use: have the build host swap it for the
+    new one (aio-buildd ui-key-replace, over the old key), check the new one
+    works, then forget the old one. Returns what happened, or "" if nothing to do."""
+    if not OLD_UI_KEY.is_file() or not config()["host"]:
+        return ""
+    new = await ensure_key()
+    await call_json("ui-key-replace", input=new.encode())          # still over the old key
+    for p in (OLD_UI_KEY, OLD_UI_KEY.with_suffix(".pub")):
+        p.rename(p.with_name(p.name + ".retired"))                 # the new one, from here on
+    try:
+        await call_json("version")
+    except BuildError:
+        for p in (OLD_UI_KEY, OLD_UI_KEY.with_suffix(".pub")):     # put it back: the build host still has it?
+            p.with_name(p.name + ".retired").rename(p)
+        raise
+    for p in (OLD_UI_KEY, OLD_UI_KEY.with_suffix(".pub")):
+        p.with_name(p.name + ".retired").unlink(missing_ok=True)
+    return "This host's key for the build host is now RSA-4096 (the key policy)"
+
+
 def host_key() -> str:
     """The build host's key ("type base64") as this host pinned it on first
     contact: the worker's installer pins it on the Mac, under the name and
-    port the Mac uses, so the Mac never trusts a key on first contact."""
+    port the Mac uses, so the Mac never trusts a key on first contact. Its
+    RSA key: the only kind the key policy's ssh options accept."""
     try:
         lines = [ln.split() for ln in KNOWN_HOSTS.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
     except OSError:
         return ""
     lines = [f for f in lines if len(f) >= 3]
-    f = next((f for f in lines if f[1] == "ssh-ed25519"), lines[0] if lines else None)
+    f = next((f for f in lines if f[1] == "ssh-rsa"), None)
     return f"{f[1]} {f[2]}" if f else ""
 
 
@@ -197,11 +228,16 @@ def target() -> tuple[str, int]:
 
 
 def ssh_base() -> list[str]:
+    import keypolicy
     c = config()
-    return ["ssh", "-F", "/dev/null", "-i", str(UI_KEY), "-o", "IdentitiesOnly=yes",
+    key = active_key()
+    # until rotate_key() has run, the old Ed25519 key must still be offered (that one key only)
+    old = ["-o", "PubkeyAcceptedAlgorithms=rsa-sha2-512,ssh-ed25519"] if key == OLD_UI_KEY else []
+    return ["ssh", "-F", "/dev/null", "-i", str(key), "-o", "IdentitiesOnly=yes", *old, *keypolicy.SSH_OPTS,
             "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "StrictHostKeyChecking=accept-new",
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=20",
-            "-o", "ControlMaster=auto", "-o", f"ControlPath={RUNTIME}/builds-ssh-%C",
+            # per key: a connection made with the old key isn't reused after a rotation
+            "-o", "ControlMaster=auto", "-o", f"ControlPath={RUNTIME}/builds-ssh-{'o' if key == OLD_UI_KEY else 'n'}-%C",
             "-o", "ControlPersist=300", "-p", str(c["port"])]
 
 
@@ -265,6 +301,12 @@ class Monitor:
             proc = None
             try:
                 await ensure_key()
+                if OLD_UI_KEY.is_file():
+                    try:
+                        if said := await rotate_key():
+                            print(f"Apple builds: {said}", flush=True)
+                    except BuildError as e:          # an older aio-buildd: run bin/install-buildhost there
+                        self.error = f"couldn't move to this host's RSA-4096 key yet: {e}"
                 proc = await asyncio.create_subprocess_exec(
                     *ssh_base(), config()["host"], "watch", stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=16 << 20)
