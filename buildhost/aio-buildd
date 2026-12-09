@@ -543,7 +543,7 @@ def cmd_seal_key(worker: str):
     emit({"ok": True})
 
 
-CERT_RE = re.compile(r"^ssh-ed25519-cert-v01@openssh\.com [A-Za-z0-9+/]+=* ?[A-Za-z0-9 _.@-]{0,100}$")
+CERT_RE = re.compile(r"^ssh-(rsa|ed25519)-cert-v01@openssh\.com [A-Za-z0-9+/]+=* ?[A-Za-z0-9 _.@-]{0,100}$")
 
 
 def cmd_jump_cert_put(name: str):
@@ -551,7 +551,7 @@ def cmd_jump_cert_put(name: str):
         die("bad worker name")
     cert = sys.stdin.read(16384).strip()
     if not CERT_RE.match(cert):
-        die("that isn't an ssh-ed25519 certificate")
+        die("that isn't an ssh certificate")
     (STATE / "workers").mkdir(parents=True, exist_ok=True)
     p = STATE / "workers" / f"{name}.jumpcert"
     tmp = p.with_name(f".{name}.jumpcert.tmp")

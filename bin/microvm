@@ -104,7 +104,14 @@ ssh)
   [[ -S $agent ]] && { export SSH_AUTH_SOCK="$agent"; opts+=(-A); }
   # systemd's ssh_config.d/20-systemd-ssh-proxy.conf makes vsock/<cid> work
   # (and skips host keys: the host assigns the CID, nothing else can take it)
-  exec ssh -i "$VM/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR \
+  # The key policy (ui/keypolicy.py): an RSA-4096 key, RSA-SHA-512 host keys and
+  # signatures, no curve25519. A VM started before it still knows only its old
+  # Ed25519 key (until its next start), so that one is offered too while it exists.
+  keys=(-i "$VM/vm_key"); pubalgs=rsa-sha2-512
+  [[ -f $VM/id_ed25519 ]] && { keys+=(-i "$VM/id_ed25519"); pubalgs+=,ssh-ed25519; }
+  exec ssh "${keys[@]}" -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR \
+    -o PubkeyAcceptedAlgorithms=$pubalgs -o HostKeyAlgorithms=rsa-sha2-512 \
+    -o KexAlgorithms=ecdh-sha2-nistp521,ecdh-sha2-nistp384,diffie-hellman-group18-sha512,diffie-hellman-group16-sha512 \
     "${opts[@]}" "dev@vsock/$VM_CID" "$@"
   ;;
 

@@ -465,8 +465,9 @@ runs in a VM of its own, as `dev` with passwordless sudo and Docker, in `/projec
     - **When it applies:** container proxies and VM proxies take the change at once;
       Claude takes it on its next start.
   - **An SSH key:** change its comment, or replace the key under the same name and
-    assignments. A replacement is generated (ed25519, ECDSA P-521 or RSA 4096) or
-    imported.
+    assignments. A replacement is generated (RSA-4096 or ECDSA P-521) or imported. Keys
+    below the [key policy](#key-policy) (Ed25519, P-256, RSA under 4096 bits) are refused,
+    and ones already in the pool are marked.
     - **Workspace agents** take the new key at once.
     - **The old public key** stops working wherever it was trusted (deploy keys,
       `authorized_keys`).
@@ -817,7 +818,7 @@ Mac --ssh, worker key + certificate--> aio-buildjump@VPS --may only open 127.0.0
 - **Certificates:** signed for the worker's key, principal `aio-buildjump`, port forwarding
   only, for 90 days. This host renews each one with 30 days left and hands it to the build
   host; the worker picks it up over its connection (`jump-cert`) and keeps it next to its key
-  (`~/.aio-build/worker_ed25519-cert.pub`). **Removing a worker** stops it at the build host at
+  (`~/.aio-build/worker_key-cert.pub`). **Removing a worker** stops it at the build host at
   once; its certificate isn't renewed, so the VPS lets it reach port 18422 (and no further)
   until that runs out. A Mac that is off for longer than its certificate needs the command from
   its row again.
@@ -921,7 +922,10 @@ The agent signs in one of two ways:
   Loki, local Grafana address and retention, Claude Code telemetry — with *Save & apply*
   and *Stop monitoring*. See [Monitoring](#monitoring).
 - **HTTPS certificate** (*Settings*): download the UI's CA (`/ca.crt`) with its SHA-256
-  fingerprint, to trust it in your browser or system.
+  fingerprint, to trust it in your browser or system. For 30 days after a new CA is made
+  (e.g. moved to P-384 by the key policy) the card says to import it again.
+- **Key policy** (*Settings*): every key this host makes, holds or pins, checked against
+  the [key policy](#key-policy), with what to do about each one below it.
 - **Sandbox notes** (*Settings*): edit the CLAUDE.md block described above; *Reset to
   default* goes back to `ui/claude-md-additions.md`.
 - **Backup** (*Settings*): tarballs of the workspace folders, this app's settings and
@@ -996,13 +1000,77 @@ system password.
   turn it off with `Environment=AIO_TOKEN_LOGIN=0` in the UI's unit. The token also keys
   the sandbox views' capability links, so keep the file either way.
 
+### Key policy
+
+No 256-bit curve keys anywhere this host has a choice: no NIST P-256, no Ed25519/X25519.
+The rules live in `ui/keypolicy.py`; the shell scripts that make keys carry the same
+values.
+
+- **TLS:** ECDSA P-384 certificates with SHA-384 signatures, and P-384 key exchange
+  only. This covers:
+  - the UI's CA and certificate (`bin/sandbox-ui-cert`; a P-256 CA is made again, so
+    import `ca.crt` on your devices once more);
+  - each container proxy's CA, and the proxy service's host certificates;
+  - nono's TLS interception, with our patch `nono/patches/0002-p384-intercept-ca.patch`
+    (`bin/build-nono --install`). Released nono loads a container proxy's CA as P-256
+    only, so those CAs stay P-256 until the patched nono is installed.
+  - Caddy on the VPS (`key_type p384`, `curves secp384r1`).
+- **SSH, and everything else:** RSA-4096 keys with `rsa-sha2-512` signatures. Every ssh
+  this system starts only accepts RSA host keys and uses key exchange without curve25519
+  (ECDH P-384/P-521, or DH groups 16/18 with SHA-512). Post-quantum hybrid key exchange
+  (`mlkem768x25519`) is left out with it, since it uses X25519. This covers:
+  - this host's key for the build host;
+  - the Mac workers' keys and the VPS certificate signing key;
+  - the sharing relay's tunnel key and the microVM keys;
+  - the SSH keys the Keys page generates.
+
+  Pinned host keys are the RSA ones. `bin/install-buildhost --rsa-host-key` and the VPS
+  script make a host's RSA host key 4096-bit; the host's other host keys stay for other
+  clients.
+- **Refused:** importing or pasting a key below the policy (SSH pool keys, login and
+  upload keys, worker keys).
+- **Exceptions:** accepted because their maker only offers P-256 or Ed25519, never made
+  here, and listed by the audit:
+  - passkeys;
+  - FIDO security-key SSH keys (`sk-*`);
+  - App Store Connect API keys (`.p8`, always P-256).
+- **Provider-fixed, listed for information:** GitHub App keys, Google service-account
+  keys and Apple signing certificates (RSA-2048), and Cloudflare's edge certificate.
+- **Not covered:** key exchange with outside servers through nono's proxy. Their side
+  chooses it.
+
+**Moving existing keys over.** Nothing is cut off on the way:
+
+1. **This host:** `bin/update-host` remakes the UI's certificate. The UI moves its build
+   host key to RSA by itself, handing the build host the new key over the old one
+   (`aio-buildd ui-key-replace`).
+2. **nono:** `bin/build-nono --install`. After that, container proxy CAs are remade as
+   P-384 when their containers next start.
+3. **VPS:** run its script again (*Settings → Sharing relay*). It:
+   - makes the VPS's RSA host key 4096-bit;
+   - trusts the new tunnel key and signing key next to the old ones.
+
+   Then press *Re-check host key*, to pin the RSA key. Within 10 minutes this host notices
+   the VPS takes the new keys. It stops using the old ones and signs every Mac's
+   certificate again with the new signing key, which the Mac fetches within the hour.
+4. **Each Mac:** run its install command again. That gives it an RSA-4096 key, keeps its
+   settings, and pins the RSA host keys. Then use *Replace key* on the worker, and run the
+   certificate command its row shows.
+5. **VPS, once more, a week later:** run the script again to drop the old keys.
+6. **microVMs:** `bin/microvm-image` for the guest's RSA-only sshd. Each VM gets its RSA
+   key at its next start.
+7. **Your own SSH keys in the pool:** replace them when you're ready (*Edit → Generate a
+   new key*), then update where they're registered.
+
+*Settings → Key policy* shows what's left.
+
 ## Importing projects
 
 On the machine the project is on now (Linux or macOS, python3 + rsync), get
 `export-claude-project` (link on the *Import* page, or `bin/` here) and run:
 
 ```bash
-ssh-keygen -t ed25519 -f ~/.ssh/sandboxes-upload     # add the .pub under Import → Upload keys
+ssh-keygen -t rsa -b 4096 -f ~/.ssh/sandboxes-upload     # add the .pub under Import → Upload keys
 python3 export-claude-project ~/code/my-app --to metahertz@<host> -i ~/.ssh/sandboxes-upload
 ```
 
@@ -1102,8 +1170,9 @@ Setup, all in *Settings → Sharing relay*, once you have a VPS with a public IP
 
 1. **Fill in** the share name, the desktop name (optional), and the VPS's
    hostname or IP and SSH port, then save.
-2. **Confirm the VPS's SSH host key.** The page shows its fingerprint; compare
-   it with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the VPS. Once
+2. **Confirm the VPS's SSH host key.** The page shows the fingerprint of its RSA host
+   key (the [key policy](#key-policy)); compare it with
+   `ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub` on the VPS. Once
    confirmed it's pinned, and the tunnel only ever talks to that key. Saving
    also makes the tunnel's key (`secrets/relay/`) and starts the share listener.
 3. **Run the VPS setup script** that appears on the card, on the VPS as root.

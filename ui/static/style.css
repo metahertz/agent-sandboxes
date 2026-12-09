@@ -475,3 +475,4 @@ body.stale .ws-list, body.stale #detail .detail-head .pill { opacity: .55; trans
 .audit-tag.weak { color: var(--bad); border-color: var(--bad); }
 .audit-tag.exception { color: var(--warn); }
 .policy-weak { color: var(--bad); font-size: 12.5px; margin-top: 2px; }
+@media (max-width: 760px) { #bh-workers .keyrow { flex-direction: column; align-items: stretch; } }

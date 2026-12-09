@@ -50,13 +50,13 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "5"
+VERSION = "6"
 CONFIG = Path(os.environ.get("AIO_BUILD_CONFIG", "~/.aio-build/config.json")).expanduser()
 DEFAULTS = {
     "name": "", "host": "", "port": 22,
     "jump": "", "jump_port": 22,        # a Mac elsewhere: aio-buildjump@<VPS> (the sharing relay's VPS)
     "pinned": False,                    # known_hosts holds the hosts' keys from the installer: no trust on first use
-    "key": "~/.aio-build/worker_ed25519", "known_hosts": "~/.aio-build/known_hosts",
+    "key": "~/.aio-build/worker_key", "known_hosts": "~/.aio-build/known_hosts",
     "image": "ghcr.io/cirruslabs/macos-sequoia-xcode:latest",
     "max_vms": 1,                       # Apple's licence: at most 2 macOS VMs per Mac
     "tart": "tart",
@@ -68,6 +68,13 @@ DEFAULTS = {
     "ssh_args": [],                     # more ssh options, e.g. ["-F", "/dev/null"] to ignore ~/.ssh/config
 }
 MAX_RESULT_LOG = 5 << 20
+# The key policy (agent-sandboxes ui/keypolicy.py): RSA-SHA-512 host keys and
+# signatures, key exchange without curve25519; every ssh this worker makes
+POLICY_SSH = ["-o", "HostKeyAlgorithms=rsa-sha2-512",
+              "-o", "PubkeyAcceptedAlgorithms=rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com",
+              "-o", "CASignatureAlgorithms=rsa-sha2-512",
+              "-o", "KexAlgorithms=ecdh-sha2-nistp521,ecdh-sha2-nistp384,"
+                    "diffie-hellman-group18-sha512,diffie-hellman-group16-sha512"]
 
 # Same rules as aio-buildd's check (it refused anything else at push time;
 # checked again because the commands below are built from these strings)
@@ -170,7 +177,7 @@ class Worker:
         self.name = cfg["name"]
         self.user_host = cfg["host"]
         key, known = str(Path(cfg["key"]).expanduser()), str(Path(cfg["known_hosts"]).expanduser())
-        common = ["-i", key, "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={known}",
+        common = ["-i", key, "-o", "IdentitiesOnly=yes", *POLICY_SSH, "-o", f"UserKnownHostsFile={known}",
                   "-o", f"StrictHostKeyChecking={'yes' if cfg['pinned'] else 'accept-new'}", "-o", "BatchMode=yes",
                   "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4"]
         # One connection for the polls, heartbeats, logs and git (a WAN or jump-host
@@ -294,7 +301,7 @@ class Worker:
         """Through the VPS: keep the certificate the UI renews (via the build
         host) next to the key, where ssh picks it up for the next connection."""
         cert = self.ssh("jump-cert").decode(errors="replace").strip()
-        if not re.fullmatch(r"ssh-ed25519-cert-v01@openssh\.com [A-Za-z0-9+/]+=* ?[A-Za-z0-9 _.@-]{0,100}", cert):
+        if not re.fullmatch(r"ssh-(rsa|ed25519)-cert-v01@openssh\.com [A-Za-z0-9+/]+=* ?[A-Za-z0-9 _.@-]{0,100}", cert):
             return
         path = Path(self.cfg["key"]).expanduser().with_name(Path(self.cfg["key"]).name + "-cert.pub")
         try:
@@ -310,7 +317,7 @@ class Worker:
     def heartbeat_loop(self):
         sealed_at = cert_at = 0.0
         while True:
-            if self.cfg["jump"] and time.time() - cert_at > 6 * 3600:
+            if self.cfg["jump"] and time.time() - cert_at > 3600:
                 cert_at = time.time()
                 try:
                     self.jump_cert()

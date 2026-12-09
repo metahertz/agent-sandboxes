@@ -27,11 +27,13 @@ import os
 import re
 import time
 
+import keypolicy
 import shares
 from common import ROOT, die_with_parent, read_env
 
 DIR = ROOT / "secrets" / "relay"
-KEY = DIR / "id_ed25519"
+KEY = DIR / "relay_key"            # RSA-4096 (the key policy)
+OLD_KEY = DIR / "id_ed25519"        # from before: offered too, until the VPS takes the new one
 KNOWN = DIR / "known_hosts"
 RELAY_USER = "aio-relay"
 JUMP_USER = "aio-buildjump"       # the Macs' way in: may only open BUILD_PORT on the VPS
@@ -102,7 +104,7 @@ async def ensure_key() -> str:
     """The tunnel's key (made once; the VPS's authorized_keys holds its public half)."""
     if not KEY.is_file():
         DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
-        rc, _, err = await _run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C",
+        rc, _, err = await _run("ssh-keygen", "-q", *keypolicy.SSH_KEYGEN, "-N", "", "-C",
                                 f"agent-sandboxes relay {os.uname().nodename}", "-f", str(KEY))
         if rc != 0:
             raise RuntimeError(f"ssh-keygen: {err.strip()}")
@@ -116,6 +118,52 @@ def public_key() -> str:
         return ""
 
 
+def old_public_key() -> str:
+    """The Ed25519 tunnel key from before the key policy, while it's still in use."""
+    try:
+        return OLD_KEY.with_suffix(".pub").read_text().strip() if OLD_KEY.is_file() else ""
+    except OSError:
+        return ""
+
+
+def pinned_kind() -> str:
+    """The pinned VPS host key's type: ssh-rsa once re-pinned after the key policy."""
+    try:
+        line = next(ln for ln in KNOWN.read_text().splitlines() if ln.strip())
+        return line.split()[1]
+    except (OSError, StopIteration, IndexError):
+        return ""
+
+
+def ssh_opts(old_key: bool) -> list[str]:
+    """The key policy's ssh options, loosened only for what's still pinned or
+    held from before it (an Ed25519 host key or tunnel key), until replaced."""
+    first = []
+    if old_key:
+        first += ["-o", "PubkeyAcceptedAlgorithms=rsa-sha2-512,ssh-ed25519"]
+    if pinned_kind() not in ("", "ssh-rsa"):
+        first += ["-o", f"HostKeyAlgorithms={pinned_kind()}"]      # the one pinned, until re-pinned as RSA
+    return first + keypolicy.SSH_OPTS
+
+
+async def probe(user: str, key: Path, cert: Path | None = None) -> bool | None:
+    """Does the VPS let `key` (with `cert`) in as `user`? True, False (refused)
+    or None (couldn't tell: the VPS isn't reachable). Its forced command ends
+    the session at once; only the login is tested."""
+    env = settings()
+    if not (env["vps"] and KNOWN.is_file()):
+        return None
+    cmd = ["ssh", "-F", "none", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", str(key),
+           *(["-o", f"CertificateFile={cert}"] if cert else []), *ssh_opts(False),
+           "-o", f"UserKnownHostsFile={KNOWN}", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15",
+           "-p", str(env["sshPort"]), f"{user}@{env['vps']}", "true"]
+    # the pinned host key may still be Ed25519: ssh_opts(False) allows it then
+    rc, _, err = await _run(*cmd, timeout=30)
+    if "Permission denied" in err:
+        return False
+    return True if rc != 255 else None
+
+
 async def key_fingerprint() -> str:
     pub = public_key()
     try:
@@ -125,8 +173,8 @@ async def key_fingerprint() -> str:
 
 
 async def scan(vps: str, port: int) -> tuple[str, str]:
-    """The VPS's ed25519 host key: (known_hosts line, its SHA256 fingerprint)."""
-    rc, out, _ = await _run("ssh-keyscan", "-T", "10", "-p", str(port), "-t", "ed25519", vps, timeout=20)
+    """The VPS's RSA host key (the key policy): (known_hosts line, its SHA256 fingerprint)."""
+    rc, out, _ = await _run("ssh-keyscan", "-T", "10", "-p", str(port), "-t", "rsa", vps, timeout=20)
     lines = [ln for ln in out.splitlines() if ln and not ln.startswith("#")]
     if not lines:
         raise RuntimeError(f"Couldn't get {vps}'s SSH host key on port {port}: is it reachable from this host?")
@@ -188,6 +236,10 @@ cf=$(echo $cf)
 case $cf in *.*/*:*/*) ;; *) echo "couldn't fetch Cloudflare's address ranges" >&2; exit 1 ;; esac
 cat > /etc/caddy/aio-share.caddy <<CADDY
 {names} {{
+	tls {{
+		key_type p384
+		curves secp384r1
+	}}
 	@notcloudflare not remote_ip $cf
 	abort @notcloudflare
 	reverse_proxy 127.0.0.1:{p} {{
@@ -276,33 +328,55 @@ echo "Keys installed for {u}: $(ssh-keygen -lf {keys} | cut -d' ' -f2 | tr '\\n'
 """
 
 
-def vps_script(build_ca: str | None = None) -> str:
-    """build_ca: while Macs elsewhere may build through the VPS, the public key
-    that signs their certificates (Build workers): the VPS trusts it once."""
+HOST_KEY_PART = """# 0. The key policy: this VPS's RSA host key, 4096-bit (the tunnel and the Macs only accept RSA host keys).
+#    Its other host keys stay for your own ssh clients.
+hk=/etc/ssh/ssh_host_rsa_key
+bits=$(ssh-keygen -lf $hk.pub 2>/dev/null | cut -d' ' -f1)
+if [ "${bits:-0}" -lt 4096 ]; then
+  rm -f $hk $hk.pub
+  ssh-keygen -q -t rsa -b 4096 -N "" -f $hk
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd
+  echo "Made a 4096-bit RSA host key (was ${bits:-none})"
+fi
+echo "This VPS's RSA host key: $(ssh-keygen -lf $hk.pub | cut -d' ' -f2)  (Settings, Sharing relay: Re-check host key, and compare)"
+"""
+
+
+def vps_script(build_cas: list[str] | None = None) -> str:
+    """build_cas: while Macs elsewhere may build through the VPS, the public
+    keys that sign their certificates (Build workers): the VPS trusts the new
+    one, and an old one while Macs may still hold its certificates."""
     cfg, pub = settings(), public_key()
     if not cfg["shareHost"] or not pub:
         return ""
     names = cfg["shareHost"] + (f", {cfg['desktopHost']}" if cfg["desktopHost"] else "")
     u, p = RELAY_USER, shares.RELAY_PORT
-    listen = [p] + ([BUILD_PORT] if build_ca is not None else [])
+    listen = [p] + ([BUILD_PORT] if build_cas is not None else [])
+    opts = ("restrict,port-forwarding," + ",".join(f'permitlisten="127.0.0.1:{x}"' for x in listen)
+            + ',command="/bin/false"')
+    # the old Ed25519 tunnel key too, until the tunnel has moved to the RSA one
     user_part = vps_user_part(
         u, "1. A user that may only open the tunnels: no shell, no other forwards.",
-        ["restrict,port-forwarding," + ",".join(f'permitlisten="127.0.0.1:{x}"' for x in listen)
-         + f',command="/bin/false" {pub}'],
+        [f"{opts} {k}" for k in (pub, old_public_key()) if k],
         ["AllowTcpForwarding remote", "PermitListen " + " ".join(f"127.0.0.1:{x}" for x in listen)], "remote")
-    if build_ca is not None:
-        ca = " ".join(build_ca.split()[:2])
+    if build_cas is not None:
         lines = [f'cert-authority,principals="{JUMP_USER}",restrict,port-forwarding,'
-                 f'permitopen="127.0.0.1:{BUILD_PORT}",command="/bin/false" {ca} agent-sandboxes-build-ca']
+                 f'permitopen="127.0.0.1:{BUILD_PORT}",command="/bin/false" {" ".join(ca.split()[:2])} '
+                 f'agent-sandboxes-build-ca{"" if i == 0 else "-old"}' for i, ca in enumerate(build_cas)]
         user_part += "\n" + vps_user_part(
             JUMP_USER, f"1b. Mac build workers' way to the build host: they may only open 127.0.0.1:{BUILD_PORT}"
             " (the build tunnel), with a certificate this host signs for each worker. Adding a Mac needs"
             " nothing here.", lines, ["AllowTcpForwarding local", f"PermitOpen 127.0.0.1:{BUILD_PORT}",
                                       "PermitListen none"], "local")
+    user_part = HOST_KEY_PART + "\n" + user_part
     caddy = caddy_cloudflare(names, p) if cfg["cloudflare"] else f"""# 2. Caddy: HTTPS for {names} (Let's Encrypt), to the tunnel (it sets X-Forwarded-For itself)
 command -v caddy >/dev/null 2>&1 || {{ apt-get update && apt-get install -y caddy; }}
 cat > /etc/caddy/aio-share.caddy <<'CADDY'
 {names} {{
+	tls {{
+		key_type p384
+		curves secp384r1
+	}}
 	reverse_proxy 127.0.0.1:{p}
 }}
 CADDY
@@ -340,19 +414,23 @@ class Tunnel:
 
     def command(self) -> list[str]:
         env = settings()
+        # the RSA key first; the old Ed25519 one too while the VPS may only have that
+        keys = ["-i", str(KEY)] + (["-i", str(OLD_KEY)] if OLD_KEY.is_file() else [])
         return ["ssh", "-F", "none", "-N", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-                "-i", str(KEY), "-o", f"UserKnownHostsFile={KNOWN}", "-o", "StrictHostKeyChecking=yes",
+                *keys, *ssh_opts(OLD_KEY.is_file()), "-o", f"UserKnownHostsFile={KNOWN}", "-o", "StrictHostKeyChecking=yes",
                 "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                 "-o", "ConnectTimeout=15", "-p", str(env["sshPort"]),
                 "-R", self.forward(), f"{RELAY_USER}@{env['vps']}"]
 
     def ready(self) -> bool:
         env = settings()
-        return bool(env["vps"] and env["shareHost"] and KEY.is_file() and KNOWN.is_file())
+        return bool(env["vps"] and env["shareHost"] and (KEY.is_file() or OLD_KEY.is_file()) and KNOWN.is_file())
 
     async def apply(self):
         """Start, restart or stop it to match the settings."""
         await self.stop()
+        if OLD_KEY.is_file() and not KEY.is_file():
+            await ensure_key()                     # the RSA key, offered first from now on
         if self.enabled() and self.ready() and self.forward():
             self.task = asyncio.create_task(self._loop())
 

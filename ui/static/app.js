@@ -1617,7 +1617,9 @@ async function loadBuildHost() {
     let certBox = null;
     if (jc) {
       // the Mac's VPS certificate: public, run once on the Mac (renewals come through the build host)
-      const cmd = `printf '%s\\n' '${jc.cert}' > ~/.aio-build/worker_ed25519-cert.pub && launchctl kickstart -k gui/$(id -u)/dev.agent-sandboxes.build-worker`;
+      // next to the worker's key: worker_key (RSA, the key policy) or, from before it, worker_ed25519
+      const file = jc.cert.startsWith("ssh-rsa-") ? "worker_key" : "worker_ed25519";
+      const cmd = `printf '%s\\n' '${jc.cert}' > ~/.aio-build/${file}-cert.pub && launchctl kickstart -k gui/$(id -u)/dev.agent-sandboxes.build-worker`;
       const copy = el("button", { className: "btn", type: "button", textContent: "Copy" });
       const code = el("code", { textContent: cmd });
       copy.addEventListener("click", async () => {
@@ -1629,8 +1631,18 @@ async function loadBuildHost() {
         el("p", { className: "hint", textContent: "Run this once on the Mac. Later renewals reach it on their own." }),
         el("div", { className: "bh-cmd" }, code, copy));
     }
+    // a new key for the same worker (install-worker made one): the add form, with the name filled in
+    const replace = el("button", { className: "btn ghost", type: "button", textContent: "Replace key" });
+    replace.addEventListener("click", () => {
+      const f = $("#bh-add").elements;
+      f.name.value = n; f.key.value = ""; f.key.focus();
+      bhMsg(`Paste ${n}'s new key (the one install-worker printed) and press Add worker: it replaces the old one.`);
+    });
+    const weak = keys.find((k) => k.name === n && !/^ssh-rsa |^ecdsa-sha2-nistp(384|521) /.test(k.key));
     return el("div", { className: "keyrow" },
-      el("div", { className: "bh-worker" }, el("strong", { textContent: n }), el("div", { className: "muted", textContent: facts }), certBox), del);
+      el("div", { className: "bh-worker" }, el("strong", { textContent: n }), el("div", { className: "muted", textContent: facts }),
+        weak ? el("div", { className: "policy-weak", textContent: "Its key is below the key policy: install the worker again on the Mac (same command), then Replace key." }) : "",
+        certBox), el("div", { className: "row" }, replace, del));
   });
   if (!rows.length) rows.push(el("p", { className: "muted", textContent: r.connected ? "No workers yet: add one below." : "Connect to the build host to see its workers." }));
   $("#bh-workers").replaceChildren(...rows);
@@ -1660,6 +1672,8 @@ function renderBuildRemote(r, user, known, hostLabel) {
     ? cmd + known([`${hostLabel("127.0.0.1", x.buildPort)} ${r.hostKey}`, x.vpsKnown])
     : cmd;
   if (!r.hostKey) bhMsg("Test the connection to the build host first, so its key can be pinned on the Mac.", true);
+  else if (x.vpsKnown && !/ ssh-rsa /.test(` ${x.vpsKnown} `))
+    bhMsg("The VPS's pinned host key isn't its RSA key yet (the key policy): run the VPS script, then Settings → Sharing relay → Re-check host key, before installing a Mac.", true);
 }
 
 $("#bh-remote").addEventListener("change", async (ev) => {

@@ -63,7 +63,7 @@ from common import (CONTAINER_PROXY_PORT, CONTAINER_PROXY_SECRETS, DEFAULT_POLIC
                     container_password_path, container_profile_path, die_with_parent, egress_port, is_archived,
                     is_dormant, hermes_off, features, FEATURES_ENV,
                     is_microvm, load_policy, load_ws, parse_net_entry, policy_path, proxyd_source_version, read_env,
-                    set_archived, substituted, token_meta, token_placeholder, vm_browser, vm_cid, ws_agent, NONO_LOGS,
+                    set_archived, substituted, token_meta, nono_p384, token_placeholder, vm_browser, vm_cid, ws_agent, NONO_LOGS,
                     APPROVAL_TIMEOUT, approval_sock)
 import auth  # noqa: E402
 import gbroker  # noqa: E402
@@ -3063,9 +3063,6 @@ async def policy_api(ws: dict[str, str], req: Request, w):
                                "chatShares": shares.chat_guests(name) if ws_agent(ws) == "hermes" else []})
 
 
-NONO_BUILT = Path("/usr/local/bin/nono.built")       # bin/build-nono --install: tag, commit, patches
-
-
 def key_audit() -> dict:
     """Every key we hold, make or pin, against the key policy (ui/keypolicy.py):
     ok, weak (with how to fix it), exception (accepted, why) or info (provider-fixed)."""
@@ -3096,28 +3093,44 @@ def key_audit() -> dict:
     tls("TLS", "This UI's certificate", TLS_DIR / "server.crt", upd)
     for ws in all_ws():
         n = ws["WS_NAME"]
-        tls("TLS", f"{n}: container proxy CA", container_ca_paths(n)[0], "made again when the workspace's container next starts")
+        tls("TLS", f"{n}: container proxy CA", container_ca_paths(n)[0],
+            "made again when the workspace's container next starts" if nono_p384()
+            else "stays P-256 until nono with patch 0002 is installed (bin/build-nono --install): nono loads it")
     leaves = list(CONTAINER_PROXY_SECRETS.glob("*.leaf/*.crt"))
     weak_leaves = [p for p in leaves if not keypolicy.tls_ok(p)]
     if leaves:
         add("TLS", f"Proxy service host certificates ({len(leaves)})", f"{len(weak_leaves)} below policy" if weak_leaves else "ECDSA P-384",
             "weak" if weak_leaves else "ok", "remade within a week, or when the proxy service restarts" if weak_leaves else "")
-    built = read(NONO_BUILT)
-    nono_ok = "p384" in built
+    nono_ok = nono_p384()
     add("TLS", "nono's TLS interception CA (per agent session)", "ECDSA P-384" if nono_ok else "ECDSA P-256",
         "ok" if nono_ok else "weak", "" if nono_ok else "bin/build-nono --install (patch 0002)")
 
     b = builds
-    ssh("SSH (ours)", "This host → build host", read(Path(f"{b.UI_KEY}.pub")), "rotated from Build workers")
+    ssh("SSH (ours)", "This host → build host", read(Path(f"{b.active_key()}.pub")),
+        "moved to RSA-4096 when the build host connects (needs its aio-buildd updated: bin/install-buildhost)")
     if hk := b.host_key():
         ssh("SSH (ours)", "Build host's host key (pinned)", hk, "bin/install-buildhost --rsa-host-key")
     for name, key in sorted(b.pinned_worker_keys().items()):
         ssh("SSH (ours)", f"Mac worker {name}", key, "install the worker again, then Replace key")
-    ssh("SSH (ours)", "VPS certificate signing key", b.jump_ca_pub(create=False), "rotated with the VPS script")
-    ssh("SSH (ours)", "Sharing relay tunnel key", read(Path(f"{relay.KEY}.pub")), "rotated with the VPS script")
+    run_script = "run the VPS script again (Settings → Sharing relay); this host notices within 10 minutes"
+    ssh("SSH (ours)", "VPS certificate signing key", b.jump_ca_pub(create=False), "")
+    if b.OLD_JUMP_CA.is_file():
+        ssh("SSH (ours)", "Old VPS signing key (still signs: the VPS doesn't trust the new one yet)",
+            read(b.OLD_JUMP_CA.with_suffix(".pub")), run_script)
+    retired = b.RETIRED_JUMP_CA.with_name(b.RETIRED_JUMP_CA.name + ".pub")
+    if retired.is_file():
+        until = b.RETIRED_JUMP_CA.stat().st_mtime + b.RETIRE_DAYS * 86400
+        ssh("SSH (ours)", "Old VPS signing key (no longer signs; kept so Macs can fetch new certificates)", read(retired),
+            f"left out of the VPS script after {time.strftime('%d %b', time.localtime(until))}: run it again then"
+            if time.time() < until else "run the VPS script again to drop it")
+    ssh("SSH (ours)", "Sharing relay tunnel key", read(Path(f"{relay.KEY}.pub")), "")
+    if relay.OLD_KEY.is_file():
+        ssh("SSH (ours)", "Old sharing relay tunnel key (offered until the VPS takes the new one)",
+            read(relay.OLD_KEY.with_suffix(".pub")), run_script)
     vps = read(relay.KNOWN).splitlines()
     if vps:
-        ssh("SSH (ours)", "VPS host key (pinned)", " ".join(vps[0].split()[1:]), "re-pinned after the VPS script")
+        ssh("SSH (ours)", "VPS host key (pinned)", " ".join(vps[0].split()[1:]),
+            "after the VPS script: Settings → Sharing relay → Re-check host key (pins its RSA key)")
     for ws in all_ws():
         if is_microvm(ws):
             d = vm_dir(ws["WS_NAME"])
@@ -3824,10 +3837,10 @@ def build_bundle(top: str, files: list[str]) -> bytes:
     return buf.getvalue()
 
 
-def build_relay_ca() -> str | None:
-    """For the VPS script: the key that signs the workers' certificates, while
+def build_relay_cas() -> list[str] | None:
+    """For the VPS script: the keys that sign the workers' certificates, while
     Macs elsewhere may build through it."""
-    return builds.jump_ca_pub() if builds.config()["remote"] else None
+    return builds.vps_trusted_cas() if builds.config()["remote"] else None
 
 
 async def apply_build_relay():
@@ -3840,6 +3853,38 @@ async def apply_build_relay():
             await builds.renew_jump_certs()
         except (builds.BuildError, OSError) as e:
             print(f"Apple builds: VPS certificates: {e}", flush=True)
+
+
+async def key_migration():
+    """The key policy: the tunnel key and the Macs' certificate signing key are
+    RSA now. Once the VPS takes the new ones (after its script has run again),
+    stop using the old: checked every 10 minutes while an old one is left."""
+    import tempfile
+    await asyncio.sleep(90)
+    while True:
+        try:
+            if relay.OLD_KEY.is_file() and relay.KEY.is_file() and \
+                    await relay.probe(relay.RELAY_USER, relay.KEY) is True:
+                for p in (relay.OLD_KEY, relay.OLD_KEY.with_suffix(".pub")):
+                    p.unlink(missing_ok=True)
+                shares.log("relay: the VPS takes the RSA tunnel key: the old Ed25519 one is gone "
+                           "(the VPS script drops it on its next run)")
+                await relay.tunnel.apply()
+                await apply_build_relay()
+            if builds.config()["remote"] and builds.OLD_JUMP_CA.is_file():
+                builds.jump_ca_pub()
+                with tempfile.TemporaryDirectory(dir=builds.BUILDS_DIR) as d:
+                    key, cert = await asyncio.to_thread(builds.probe_identity, Path(d))
+                    if await relay.probe(relay.JUMP_USER, key, cert) is True:
+                        builds.retire_old_ca()
+                        shares.log("builds: the VPS trusts the RSA signing key: Macs' certificates are signed "
+                                   f"again with it; the old key stays on the VPS for {builds.RETIRE_DAYS} days")
+                        await builds.renew_jump_certs()
+        except (builds.BuildError, OSError, RuntimeError, TimeoutError) as e:
+            print(f"key policy: moving to the new VPS keys: {e}", flush=True)
+        if not (relay.OLD_KEY.is_file() or builds.OLD_JUMP_CA.is_file()):
+            return
+        await asyncio.sleep(600)
 
 
 async def build_remote_status() -> dict:
@@ -5139,7 +5184,7 @@ async def sharing_status() -> dict:
             "desktop": cfg["desktop_origin"], "port": cfg["port"], "listening": bool(share_servers),
             "settings": env, "hostKey": await relay.pinned(), "publicKey": relay.public_key(),
             "tunnelKey": await relay.key_fingerprint(),
-            "tunnel": relay.tunnel.status(), "vpsScript": relay.vps_script(build_relay_ca()),
+            "tunnel": relay.tunnel.status(), "vpsScript": relay.vps_script(build_relay_cas()),
             "active": sum(1 for x in shares.listing() if x["active"])}
 
 
@@ -5468,13 +5513,15 @@ def container_ca(name: str) -> tuple[Path, Path]:
     crt, key = container_ca_paths(name)
     if crt.is_file() and key.is_file() and name not in CA_CHECKED:
         CA_CHECKED.add(name)
-        if not keypolicy.tls_ok(key):           # made before the key policy (P-256): made again
+        if nono_p384() and not keypolicy.tls_ok(key):     # made before the key policy (P-256): made again
             crt.unlink()
     if not (crt.is_file() and key.is_file()):
         CONTAINER_PROXY_SECRETS.mkdir(mode=0o700, parents=True, exist_ok=True)
         old = os.umask(0o077)
         try:
-            subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", f"ec_paramgen_curve:{keypolicy.TLS_CURVE}",
+            # nono's proxy loads this CA: P-384 once it can (patch 0002), else P-256
+            curve = keypolicy.TLS_CURVE if nono_p384() else "P-256"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", f"ec_paramgen_curve:{curve}",
                             "-out", str(key)], check=True, capture_output=True)
             subprocess.run(["openssl", "req", "-x509", "-new", "-key", str(key), "-out", str(crt), "-days", "3650",
                             keypolicy.TLS_DIGEST, "-subj", f"/CN=agent-sandboxes {name} container proxy CA",
@@ -5782,10 +5829,12 @@ def vm_prepare(name: str) -> None:
         for f in VM_DISK_FILES:      # the kernel too: its modules are on this disk
             subprocess.run(["cp", "--sparse=always", "--reflink=auto", str(VM_BASE / f), str(d / f)], check=True)
             (d / f).chmod(0o600)
-    key = d / "id_ed25519"
+    key = d / "vm_key"                            # RSA-4096 (the key policy)
     if not key.is_file():
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"agent-sandboxes {name} host",
+        subprocess.run(["ssh-keygen", "-q", *keypolicy.SSH_KEYGEN, "-N", "", "-C", f"agent-sandboxes {name} host",
                         "-f", str(key)], check=True)
+    for old in ("id_ed25519", "id_ed25519.pub"):  # from before it: the VM boots with the new key's authorized_keys
+        (d / old).unlink(missing_ok=True)
     ws = ensure_ws_key(ws)
     write_container_files(ws)                     # the proxy's profile, CA and password
     crt, _ = container_ca(name)
@@ -5793,7 +5842,7 @@ def vm_prepare(name: str) -> None:
     cfg = d / "config"
     cfg.mkdir(mode=0o700, exist_ok=True)
     write_if_changed(cfg / "hostname", name + "\n")
-    write_if_changed(cfg / "authorized_keys", (d / "id_ed25519.pub").read_text())
+    write_if_changed(cfg / "authorized_keys", (d / "vm_key.pub").read_text())
     write_if_changed(cfg / "proxy.env", vm_proxy_env_text(ws, pol))
     if ws_agent(ws) == "claude":
         sync_builds_mcp(ws["WS_DIR"], pol["builds"])
@@ -5969,7 +6018,7 @@ async def main():
     drop_ambient_caps()
     for addr in BIND:
         print(f"Agent Sandboxes UI on {SCHEME}://{addr}:{LISTEN_PORT}/", flush=True)
-    await asyncio.gather(renew_daily(), backup_scheduler(), builds.renew_jump_certs_daily(), proxyd_startup(), shares.expiry_watch(), chat_watch(),
+    await asyncio.gather(renew_daily(), backup_scheduler(), builds.renew_jump_certs_daily(), key_migration(), proxyd_startup(), shares.expiry_watch(), chat_watch(),
                          *(s.serve_forever() for s in servers + ([mcp_server] if mcp_server else [])))
 
 

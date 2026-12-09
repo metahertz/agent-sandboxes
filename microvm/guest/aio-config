@@ -21,7 +21,17 @@ grep -q " $name\$" /etc/hosts || echo "127.0.1.1 $name" >> /etc/hosts
 
 install -d -m 700 -o dev -g dev /home/dev/.ssh
 install -m 600 -o dev -g dev "$C/authorized_keys" /home/dev/.ssh/authorized_keys
-[[ -e /etc/ssh/ssh_host_ed25519_key ]] || ssh-keygen -A
+# The key policy (agent-sandboxes ui/keypolicy.py): one RSA-4096 host key, and
+# sshd only does RSA-SHA-512 and key exchange without curve25519
+hk=/etc/ssh/ssh_host_rsa_key
+if [[ ! -e $hk ]] || (( $(ssh-keygen -l -f "$hk.pub" | cut -d' ' -f1) < 4096 )); then
+  rm -f /etc/ssh/ssh_host_*
+  ssh-keygen -q -t rsa -b 4096 -N "" -f "$hk"
+fi
+printf '%s\n' "HostKey $hk" "HostKeyAlgorithms rsa-sha2-512" \
+  "PubkeyAcceptedAlgorithms rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com" \
+  "KexAlgorithms ecdh-sha2-nistp521,ecdh-sha2-nistp384,diffie-hellman-group18-sha512,diffie-hellman-group16-sha512" \
+  > /etc/ssh/sshd_config.d/10-aio-keypolicy.conf
 
 install -d -m 755 /etc/aio
 install -m 644 "$C/proxy.env" /etc/aio/proxy.env

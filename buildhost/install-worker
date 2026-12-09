@@ -4,13 +4,20 @@
 #
 #   buildhost/install-worker --host aiogit@sandbox.example.com [--port 22] \
 #       [--name mac-mini] [--image ghcr.io/cirruslabs/macos-sequoia-xcode:latest] [--max-vms 1] \
-#       [--known-hosts <base64>] [--jump aio-buildjump@vps.example.com [--jump-port 22]]
+#       [--known-hosts <base64>] [--jump aio-buildjump@vps.example.com [--jump-port 22]] [--new-key]
 #
 # --known-hosts: the hosts' keys (known_hosts lines, base64), as the web UI
 #   fills in: the Mac then never trusts a key on first contact.
 # --jump: a Mac on another network reaches the build host through the
 #   sharing relay's VPS (Build workers → Apple builds → Macs on other
 #   networks has the whole command). Its VMs get --net-softnet: off that LAN.
+#
+# --new-key: a new ssh key even if one is there (done anyway when the one
+#   there is below the key policy, e.g. Ed25519): then use "Replace key" on the
+#   worker in the web UI, with the key this prints.
+#
+# Keys follow the key policy (ui/keypolicy.py): an RSA-4096 key, and the
+# worker's ssh only accepts rsa-sha2-512 host keys and signatures.
 #
 # Installs into ~/.aio-build: the worker, its ssh key, config.json, and a
 # LaunchAgent that keeps it running while you're logged in. Prints the key
@@ -20,7 +27,7 @@
 set -euo pipefail
 
 HOST=""; PORT=22; NAME=$(scutil --get LocalHostName 2>/dev/null | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-\n' '-' || hostname -s)
-IMAGE=ghcr.io/cirruslabs/macos-sequoia-xcode:latest; MAXVMS=1; KNOWN=""; JUMP=""; JUMPPORT=22
+IMAGE=ghcr.io/cirruslabs/macos-sequoia-xcode:latest; MAXVMS=1; KNOWN=""; JUMP=""; JUMPPORT=22; NEWKEY=0
 while (($#)); do
   case $1 in
     --host) HOST=$2; shift 2 ;;
@@ -31,7 +38,8 @@ while (($#)); do
     --known-hosts) KNOWN=$2; shift 2 ;;
     --jump) JUMP=$2; shift 2 ;;
     --jump-port) JUMPPORT=$2; shift 2 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    --new-key) NEWKEY=1; shift ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -49,7 +57,16 @@ PY=$(command -v python3 || true)
 D="$HOME/.aio-build"
 mkdir -p "$D/work"; chmod 700 "$D"
 install -m 755 "$(cd "$(dirname "$0")" && pwd)/aio-build-worker" "$D/aio-build-worker"
-[[ -f $D/worker_ed25519 ]] || ssh-keygen -q -t ed25519 -N "" -C "aio-worker-$NAME" -f "$D/worker_ed25519"
+# The worker's key: RSA-4096. One from before the key policy (worker_ed25519) is
+# replaced by a new key here; the web UI's "Replace key" takes the new one.
+KEY="$D/worker_key"; REPLACED=0
+if [[ -f $D/worker_ed25519 && ! -f $KEY ]]; then NEWKEY=1; fi
+if (( NEWKEY )) || [[ ! -f $KEY ]]; then
+  [[ -f $KEY ]] && REPLACED=1
+  [[ -f $D/worker_ed25519 ]] && REPLACED=1
+  rm -f "$KEY" "$KEY.pub" "$KEY-cert.pub"
+  ssh-keygen -q -t rsa -b 4096 -N "" -C "aio-worker-$NAME" -f "$KEY"
+fi
 PINNED=false
 if [[ -n $KNOWN ]]; then
   # the hosts' keys from the web UI: they replace whatever was trusted before
@@ -69,6 +86,7 @@ if [[ ! -f $D/config.json ]]; then
   "jump": "$JUMP",
   "jump_port": $JUMPPORT,
   "pinned": $PINNED,
+  "key": "~/.aio-build/worker_key",
   "image": "$IMAGE",
   "max_vms": $MAXVMS,
   "tart": "$TART",
@@ -83,7 +101,7 @@ else
 import json, sys
 path, host, port, jump, jport, pinned = sys.argv[1:]
 c = json.load(open(path))
-c.update(host=host, port=int(port), jump=jump, jump_port=int(jport))
+c.update(host=host, port=int(port), jump=jump, jump_port=int(jport), key="~/.aio-build/worker_key")
 c["pinned"] = pinned == "true"      # no keys given: the old ones may be for another host
 if jump and "--net-softnet" not in c.get("run_args", []):
     print('note: builds now come from another network: consider "--net-softnet" in run_args (VMs off this LAN)')
@@ -91,6 +109,7 @@ with open(path, "w") as f:
     json.dump(c, f, indent=2)
 PYEOF
   echo "Kept your $D/config.json, with the connection updated"
+  NAME=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["name"])' "$D/config.json")
 fi
 
 PLIST="$HOME/Library/LaunchAgents/dev.agent-sandboxes.build-worker.plist"
@@ -113,9 +132,15 @@ launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 
 echo
-echo "Installed. In the web UI, Build workers → Apple builds → Mac workers, add:"
+if (( REPLACED )); then
+  rm -f "$D/worker_ed25519" "$D/worker_ed25519.pub" "$D/worker_ed25519-cert.pub"
+  echo "Installed, with a new RSA-4096 key. In the web UI, Build workers → Apple builds → Mac workers,"
+  echo "use \"Replace key\" on this worker with:"
+else
+  echo "Installed. In the web UI, Build workers → Apple builds → Mac workers, add:"
+fi
 echo "  name: $NAME"
-echo "  key:  $(cat "$D/worker_ed25519.pub")"
+echo "  key:  $(cat "$KEY.pub")"
 echo
 echo "Then pull the image once, so the first build doesn't wait for it:  tart pull $IMAGE"
 echo "Its log: $D/worker.log   Settings: $D/config.json (then: launchctl kickstart -k gui/$(id -u)/dev.agent-sandboxes.build-worker)"

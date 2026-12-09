@@ -603,22 +603,67 @@ async def synced_worker_keys() -> dict:
 # only lets that account forward to the build tunnel's port; the build host
 # still checks the worker's own key. A removed worker's certificate isn't
 # renewed: it stops working at the VPS when it expires.
-JUMP_CA = BUILDS_DIR / "jump_ca"             # ed25519; its .pub goes in the VPS script
-JUMP_CERTS = BUILDS_DIR / "jump_certs.json"  # {name: {key, cert, expires, pushed}}
+JUMP_CA = BUILDS_DIR / "jump_signer"         # RSA-4096 (the key policy); its .pub goes in the VPS script
+OLD_JUMP_CA = BUILDS_DIR / "jump_ca"         # Ed25519, from before: signs until the VPS trusts the new one
+RETIRED_JUMP_CA = BUILDS_DIR / "jump_ca.retired"   # no longer signs; still in the VPS script for a week
+RETIRE_DAYS = 7                              # workers fetch new certificates every few hours
+JUMP_CERTS = BUILDS_DIR / "jump_certs.json"  # {name: {key, cert, expires, pushed, ca}}
 JUMP_PRINCIPAL = "aio-buildjump"             # = relay.JUMP_USER
 CERT_DAYS, RENEW_DAYS = 90, 30
-CERT_RE = re.compile(r"^ssh-ed25519-cert-v01@openssh\.com [A-Za-z0-9+/]+=* ?[A-Za-z0-9 _.@-]{0,100}$")
+CERT_RE = re.compile(r"^ssh-(rsa|ed25519)-cert-v01@openssh\.com [A-Za-z0-9+/]+=* ?[A-Za-z0-9 _.@-]{0,100}$")
 
 
 def jump_ca_pub(create: bool = True) -> str:
-    """The signing key's public half ("type base64 comment"); made on first use."""
+    """The (new) signing key's public half ("type base64 comment"); made on first use."""
+    import keypolicy
     if not JUMP_CA.is_file() and create:
         BUILDS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-        subprocess_run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "agent-sandboxes build CA", "-f", str(JUMP_CA)])
+        subprocess_run(["ssh-keygen", "-q", *keypolicy.SSH_KEYGEN, "-N", "", "-C", "agent-sandboxes build CA",
+                        "-f", str(JUMP_CA)])
     try:
         return JUMP_CA.with_suffix(".pub").read_text().strip()
     except OSError:
         return ""
+
+
+def signer() -> Path:
+    """The key that signs certificates now: the old one until the VPS trusts the new."""
+    jump_ca_pub()
+    return OLD_JUMP_CA if OLD_JUMP_CA.is_file() else JUMP_CA
+
+
+def vps_trusted_cas() -> list[str]:
+    """For the VPS script: the new signing key, plus an old one still in use or
+    retired less than RETIRE_DAYS ago (so Macs can fetch their new certificate)."""
+    out = [jump_ca_pub()]
+    for p in (OLD_JUMP_CA, RETIRED_JUMP_CA):
+        pub = p.with_name(p.name + ".pub") if p == RETIRED_JUMP_CA else p.with_suffix(".pub")
+        if p.is_file() and pub.is_file() and (p == OLD_JUMP_CA or time.time() - p.stat().st_mtime < RETIRE_DAYS * 86400):
+            out.append(pub.read_text().strip())
+    return out
+
+
+def probe_identity(d: Path) -> tuple[Path, Path]:
+    """A throwaway key with a certificate from the new signing key, in d: to
+    ask the VPS whether it trusts that key yet (relay.probe)."""
+    import keypolicy
+    jump_ca_pub()
+    key = d / "probe"
+    subprocess_run(["ssh-keygen", "-q", *keypolicy.SSH_KEYGEN, "-N", "", "-C", "agent-sandboxes probe", "-f", str(key)])
+    subprocess_run(["ssh-keygen", "-q", "-s", str(JUMP_CA), *keypolicy.SSH_CERT_SIGN, "-I", "aio-probe",
+                    "-n", JUMP_PRINCIPAL, "-V", "-5m:+10m", "-O", "clear", "-O", "force-command=/bin/false",
+                    str(key) + ".pub"])
+    return key, d / "probe-cert.pub"
+
+
+def retire_old_ca():
+    """The VPS trusts the new signing key: sign with it from now on (every
+    certificate is signed again and handed out), keep the old for a week."""
+    for src, dst in ((OLD_JUMP_CA, RETIRED_JUMP_CA),
+                     (OLD_JUMP_CA.with_suffix(".pub"), RETIRED_JUMP_CA.with_name(RETIRED_JUMP_CA.name + ".pub"))):
+        if src.is_file():
+            src.rename(dst)
+            os.utime(dst)
 
 
 def subprocess_run(cmd: list[str], **kw):
@@ -648,15 +693,17 @@ def sign_jump_cert(name: str, key: str) -> dict:
     """A certificate for the worker's key: principal aio-buildjump, port
     forwarding only (the VPS's own line also limits it to the build port)."""
     import tempfile
-    jump_ca_pub()
+    import keypolicy
+    ca = signer()
+    alg = keypolicy.SSH_CERT_SIGN if ca == JUMP_CA else []          # RSA: rsa-sha2-512 signatures
     with tempfile.TemporaryDirectory(dir=BUILDS_DIR) as d:
         pub = Path(d) / "k.pub"
         pub.write_text(f"{key} aio-worker-{name}\n")
-        subprocess_run(["ssh-keygen", "-q", "-s", str(JUMP_CA), "-I", f"aio-worker-{name}", "-n", JUMP_PRINCIPAL,
+        subprocess_run(["ssh-keygen", "-q", "-s", str(ca), *alg, "-I", f"aio-worker-{name}", "-n", JUMP_PRINCIPAL,
                         "-V", f"-10m:+{CERT_DAYS}d", "-O", "clear", "-O", "permit-port-forwarding",
                         "-O", "force-command=/bin/false", str(pub)])
         cert = (Path(d) / "k-cert.pub").read_text().strip()
-    return {"key": key, "cert": cert, "expires": int(time.time()) + CERT_DAYS * 86400, "pushed": False}
+    return {"key": key, "cert": cert, "expires": int(time.time()) + CERT_DAYS * 86400, "pushed": False, "ca": ca.name}
 
 
 async def renew_jump_certs() -> dict:
@@ -673,7 +720,8 @@ async def renew_jump_certs() -> dict:
         changed = True
     for name, key in keys.items():
         c = certs.get(name)
-        if not c or c.get("key") != key or c.get("expires", 0) - time.time() < RENEW_DAYS * 86400:
+        if not c or c.get("key") != key or c.get("expires", 0) - time.time() < RENEW_DAYS * 86400 \
+                or c.get("ca", OLD_JUMP_CA.name) != signer().name:
             certs[name] = await asyncio.to_thread(sign_jump_cert, name, key)
             changed = True
     if changed:
