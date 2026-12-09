@@ -70,6 +70,7 @@ import gbroker  # noqa: E402
 import builds  # noqa: E402
 import applesign  # noqa: E402
 import relay  # noqa: E402
+import keypolicy  # noqa: E402
 import shares  # noqa: E402
 import netpolicy  # noqa: E402
 
@@ -1570,7 +1571,8 @@ async def ssh_key_info(kid: str) -> dict:
     _, fp, _ = await run("ssh-keygen", "-l", "-f", str(SSH_POOL / f"{kid}.pub"))
     parts = fp.split()
     return {"id": kid, "public": pub, "fingerprint": parts[1] if len(parts) > 1 else "",
-            "type": parts[-1].strip("()") if parts else "", "comment": " ".join(pub.split()[2:])}
+            "type": parts[-1].strip("()") if parts else "", "comment": " ".join(pub.split()[2:]),
+            "keyLabel": keypolicy.ssh_key_label(pub), "policy": keypolicy.ssh_key_verdict(pub)}
 
 
 async def pool_listing() -> dict:
@@ -1627,7 +1629,7 @@ def sent_as(meta: dict) -> str:
     return f"{meta['inject_header']}: {meta['credential_format']}"
 
 
-SSH_GEN_TYPES = {"ed25519": ["-t", "ed25519"], "ecdsa": ["-t", "ecdsa", "-b", "521"], "rsa": ["-t", "rsa", "-b", "4096"]}
+SSH_GEN_TYPES = {"rsa": keypolicy.SSH_KEYGEN, "ecdsa": ["-t", "ecdsa", "-b", "521"]}     # the key policy: no 256-bit curves
 
 
 def check_ssh_comment(c: str) -> str:
@@ -1676,9 +1678,9 @@ async def install_ssh_key(kid: str, body: dict, comment: str):
     tmp = SSH_POOL / f".new-{kid}-{secrets.token_hex(4)}"
     try:
         if body.get("generate"):
-            kind = SSH_GEN_TYPES.get(str(body.get("type") or "ed25519"))
+            kind = SSH_GEN_TYPES.get(str(body.get("type") or "rsa"))
             if not kind:
-                raise ValueError("Key type: ed25519, ecdsa or rsa")
+                raise ValueError("Key type: rsa (4096-bit) or ecdsa (P-521); the key policy has no Ed25519")
             rc, _, err = await run("ssh-keygen", "-q", *kind, "-N", "", "-C", comment, "-f", str(tmp))
             if rc != 0:
                 raise ValueError(f"ssh-keygen failed: {err.strip()}")
@@ -1693,6 +1695,7 @@ async def install_ssh_key(kid: str, body: dict, comment: str):
                     raise ValueError("That key is passphrase-protected. Remove it first "
                                      "(ssh-keygen -p -N '' -f <key>) or generate a key here.")
                 raise ValueError(f"Not a usable private key: {err.strip()}")
+            keypolicy.refuse_weak_ssh(pub, "That key")
             # Keep the key's own comment if it has one, else use ours.
             fields = pub.split()
             Path(f"{tmp}.pub").write_text(" ".join(fields[:2] + [comment]) + "\n")
@@ -3060,12 +3063,102 @@ async def policy_api(ws: dict[str, str], req: Request, w):
                                "chatShares": shares.chat_guests(name) if ws_agent(ws) == "hermes" else []})
 
 
+NONO_BUILT = Path("/usr/local/bin/nono.built")       # bin/build-nono --install: tag, commit, patches
+
+
+def key_audit() -> dict:
+    """Every key we hold, make or pin, against the key policy (ui/keypolicy.py):
+    ok, weak (with how to fix it), exception (accepted, why) or info (provider-fixed)."""
+    items = []
+
+    def add(group: str, what: str, label: str, verdict: str, how: str = ""):
+        items.append({"group": group, "what": what, "key": label, "verdict": verdict, "how": how})
+
+    def tls(group: str, what: str, path: Path, how: str):
+        if path.is_file():
+            ok = keypolicy.tls_ok(path)
+            add(group, what, keypolicy.tls_label(path), "ok" if ok else "weak", "" if ok else how)
+
+    def ssh(group: str, what: str, line: str, how: str):
+        if line.strip():
+            v = keypolicy.ssh_key_verdict(line)
+            add(group, what, keypolicy.ssh_key_label(line), v,
+                how if v == "weak" else keypolicy.EXCEPTIONS["fido"] if v == "exception" else "")
+
+    def read(p: Path) -> str:
+        try:
+            return p.read_text().strip()
+        except OSError:
+            return ""
+
+    upd = "bin/update-host remakes it"
+    tls("TLS", "This UI's CA", TLS_DIR / "ca.crt", f"{upd}; then import the new ca.crt on your devices")
+    tls("TLS", "This UI's certificate", TLS_DIR / "server.crt", upd)
+    for ws in all_ws():
+        n = ws["WS_NAME"]
+        tls("TLS", f"{n}: container proxy CA", container_ca_paths(n)[0], "made again when the workspace's container next starts")
+    leaves = list(CONTAINER_PROXY_SECRETS.glob("*.leaf/*.crt"))
+    weak_leaves = [p for p in leaves if not keypolicy.tls_ok(p)]
+    if leaves:
+        add("TLS", f"Proxy service host certificates ({len(leaves)})", f"{len(weak_leaves)} below policy" if weak_leaves else "ECDSA P-384",
+            "weak" if weak_leaves else "ok", "remade within a week, or when the proxy service restarts" if weak_leaves else "")
+    built = read(NONO_BUILT)
+    nono_ok = "p384" in built
+    add("TLS", "nono's TLS interception CA (per agent session)", "ECDSA P-384" if nono_ok else "ECDSA P-256",
+        "ok" if nono_ok else "weak", "" if nono_ok else "bin/build-nono --install (patch 0002)")
+
+    b = builds
+    ssh("SSH (ours)", "This host → build host", read(Path(f"{b.UI_KEY}.pub")), "rotated from Build workers")
+    if hk := b.host_key():
+        ssh("SSH (ours)", "Build host's host key (pinned)", hk, "bin/install-buildhost --rsa-host-key")
+    for name, key in sorted(b.pinned_worker_keys().items()):
+        ssh("SSH (ours)", f"Mac worker {name}", key, "install the worker again, then Replace key")
+    ssh("SSH (ours)", "VPS certificate signing key", b.jump_ca_pub(create=False), "rotated with the VPS script")
+    ssh("SSH (ours)", "Sharing relay tunnel key", read(Path(f"{relay.KEY}.pub")), "rotated with the VPS script")
+    vps = read(relay.KNOWN).splitlines()
+    if vps:
+        ssh("SSH (ours)", "VPS host key (pinned)", " ".join(vps[0].split()[1:]), "re-pinned after the VPS script")
+    for ws in all_ws():
+        if is_microvm(ws):
+            d = vm_dir(ws["WS_NAME"])
+            for f in ("vm_key.pub", "id_ed25519.pub"):
+                if (d / f).is_file():
+                    ssh("SSH (ours)", f"{ws['WS_NAME']}: microVM key", read(d / f), "made again at the VM's next start")
+                    break
+
+    for p in sorted(SSH_POOL.glob("*.pub")):
+        ssh("Your keys", f"SSH key {p.name.removesuffix('.pub')}", read(p),
+            "Keys & tokens → Edit → Generate a new key (then update where it's registered, e.g. GitHub)")
+    for scope, e in access_entries(load_access()):
+        ssh("Your keys", f"Login key ({scope}): {e.get('comment') or key_fingerprint(e['key'])}",
+            f"{e['type']} {e['key']}", "remove it and add an RSA-4096 key")
+    for pk in auth.store()["passkeys"]:
+        alg = {auth.ALG_ES256: "ES256 (P-256)", auth.ALG_EDDSA: "EdDSA (Ed25519)", auth.ALG_RS256: "RS256"}.get(pk.get("alg"), "?")
+        add("Your keys", f"Passkey {pk.get('name') or ''}".strip(), alg,
+            "ok" if pk.get("alg") == auth.ALG_RS256 else "exception", keypolicy.EXCEPTIONS["passkey"])
+    for p in sorted(TOKEN_POOL.glob("*.json")):
+        meta = token_meta(p.name.removesuffix(".json")) or {}
+        if meta.get("service") == "appstoreconnect":
+            add("Your keys", f"App Store Connect key {p.name.removesuffix('.json')}", "ECDSA P-256", "exception",
+                keypolicy.EXCEPTIONS["asc"])
+        elif meta.get("service") == "github-app":
+            add("Provider-fixed", f"GitHub App {p.name.removesuffix('.json')}", "RSA-2048", "info",
+                keypolicy.PROVIDER_FIXED["github-app"])
+    for i in applesign.identities():
+        add("Provider-fixed", f"Apple signing identity {i.get('name') or i.get('id')}", "RSA-2048", "info",
+            keypolicy.PROVIDER_FIXED["apple-cert"])
+    counts = {v: sum(1 for x in items if x["verdict"] == v) for v in ("ok", "weak", "exception", "info")}
+    return {"items": items, "counts": counts}
+
+
 async def pool_api(req: Request, parts: list[str], w):
     m = req.method
     try:
         body = json.loads(req.body or b"{}") if req.body else {}
         if parts == [] and m == "GET":
             return await send_json(w, await pool_listing())
+        if parts == ["audit"] and m == "GET":
+            return await send_json(w, await asyncio.to_thread(key_audit))
         if parts == ["ssh"] and m == "POST":
             return await send_json(w, await add_ssh_key(body), 201)
         if parts == ["tokens"] and m == "POST":
@@ -3276,7 +3369,7 @@ def parse_pubkey(text: str) -> tuple[str, str, str]:
     """One OpenSSH public key line, no options -> (type, base64 blob, comment)."""
     parts = text.strip().split(None, 2)
     if "\n" in text.strip() or len(parts) < 2 or parts[0] not in KEY_TYPES:
-        raise ValueError("Paste one public key line (ssh-ed25519 AAAA… comment), e.g. from ~/.ssh/id_ed25519.pub")
+        raise ValueError("Paste one public key line (ssh-rsa AAAA… comment), e.g. from ~/.ssh/id_rsa.pub")
     try:
         blob = base64.b64decode(parts[1], validate=True)
     except ValueError:
@@ -3284,6 +3377,7 @@ def parse_pubkey(text: str) -> tuple[str, str, str]:
     n = struct.unpack(">I", blob[:4])[0] if len(blob) > 4 else 0
     if blob[4:4 + n].decode(errors="replace") != parts[0]:
         raise ValueError("Key type and key data don't match")
+    keypolicy.refuse_weak_ssh(f"{parts[0]} {parts[1]}")       # FIDO keys (sk-*) are the exception
     comment = re.sub(r"[^A-Za-z0-9@._+ -]", "", parts[2] if len(parts) > 2 else "")[:80].strip()
     return parts[0], parts[1], comment
 

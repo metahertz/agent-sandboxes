@@ -760,6 +760,11 @@ async def cancel(ws: str, jid: str, abandon: bool = False):
 async def add_worker(name: str, key: str):
     if not WORKER_RE.match(name):
         raise BuildError("Worker name: lowercase letters, digits and -")
+    import keypolicy
+    try:
+        keypolicy.refuse_weak_ssh(key, "That worker key")
+    except ValueError as e:
+        raise BuildError(f"{e}. Install the worker again with the current install-worker: it makes an RSA-4096 key.") from None
     await call_json("add-worker", name, input=key.strip().encode())
     pin_worker_key(name, key)
     await renew_jump_certs()           # a Mac elsewhere: its certificate for the VPS

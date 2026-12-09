@@ -2080,6 +2080,8 @@ function renderMatrix(table, kind, items, describe) {
     actions.append(del);
     const item = el("td", { className: "item" }, el("strong", { textContent: it.id }), el("div", { className: "muted", textContent: describe(it) }));
     if (kind === "signing") item.append(signingProfiles(it));
+    if (kind === "ssh" && it.policy === "weak")
+      item.append(el("div", { className: "policy-weak", textContent: `${it.keyLabel}: below the key policy. Edit → Generate a new key (RSA-4096), then update where it's registered.` }));
     return el("tr", {}, item, ...tds, actions);
   });
   if (!items.length) rows.push(el("tr", {}, el("td", { className: "muted note", colSpan: wss.length + 2, textContent: "None yet." })));
@@ -2118,7 +2120,7 @@ async function loadPool() {
     return poolMsg(e.message, true);
   }
   loadGoogle();
-  renderMatrix($("#m-ssh"), "ssh", poolData.ssh, (k) => `${k.type} ${k.fingerprint} · ${k.comment}`);
+  renderMatrix($("#m-ssh"), "ssh", poolData.ssh, (k) => `${k.keyLabel || k.type} ${k.fingerprint} · ${k.comment}`);
   renderMatrix($("#m-signing"), "signing", poolData.signing || [], (s) =>
     `${s.name} · team ${s.team} · ${new Date(s.expires) < new Date() ? "EXPIRED " : "until "}${day(s.expires)}`);
   renderMatrix($("#m-tokens"), "tokens", poolData.tokens, (t) => t.service === "google" ? `${t.label} → $${baseUrlVar(t.id)} · ${t.detail}`
@@ -2505,7 +2507,7 @@ function renderKeyList(box, scope, keys, onChange) {
         el("div", { className: "muted mono", textContent: `${k.type} ${k.fingerprint}` })), del);
   });
   if (!keys.length) rows.push(el("p", { className: "muted", textContent: "No keys yet." }));
-  const ta = el("textarea", { rows: 2, spellcheck: false, placeholder: "ssh-ed25519 AAAA… you@laptop  (contents of the .pub file)" });
+  const ta = el("textarea", { rows: 2, spellcheck: false, placeholder: "ssh-rsa AAAA… you@laptop  (contents of the .pub file, RSA-4096)" });
   const add = el("button", { className: "btn", type: "button", textContent: "Add key" });
   const out = el("p", { className: "form-msg", role: "status" });
   add.addEventListener("click", async () => {
@@ -2918,8 +2920,28 @@ function googleReturn() {
   $("#google-card").scrollIntoView({ block: "center" });
 }
 
+async function loadKeyAudit() {
+  let r;
+  try { r = await api("GET", "pool/audit"); } catch (e) { $("#keys-audit").replaceChildren(el("p", { className: "form-msg err", textContent: e.message })); return; }
+  const c = r.counts;
+  setPill($("#keys-audit-state"), "key policy", c.weak ? `${c.weak} to rotate` : "all keys meet it", c.weak ? "warn" : "ok");
+  const word = { ok: "ok", weak: "rotate", exception: "exception", info: "provider" };
+  const groups = [...new Set(r.items.map((x) => x.group))];
+  $("#keys-audit").replaceChildren(...groups.map((g) => {
+    const rows = r.items.filter((x) => x.group === g);
+    const bad = rows.filter((x) => x.verdict === "weak").length;
+    return el("details", { className: "audit-group", open: bad > 0 },
+      el("summary", { textContent: `${g} (${rows.length}${bad ? `, ${bad} to rotate` : ""})` }),
+      ...rows.map((x) => el("div", { className: `audit-row ${x.verdict}` },
+        el("div", {}, el("strong", { textContent: x.what }), el("span", { className: "muted", textContent: ` · ${x.key}` }),
+          x.how ? el("div", { className: "muted", textContent: x.how }) : ""),
+        el("span", { className: `audit-tag ${x.verdict}`, textContent: word[x.verdict] }))));
+  }));
+}
+
 async function loadSettings() {
   loadAuth();
+  loadKeyAudit();
   loadFeatures();
   loadBuildHost();
   try {

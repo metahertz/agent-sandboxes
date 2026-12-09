@@ -464,3 +464,14 @@ dialog.approvals-tray::backdrop { background: #0007; }
 @media (max-width: 760px) { .conn { top: auto; bottom: 12px; } }   /* clear of the header's menu */
 @media (max-width: 760px) { body:has(#approvals-pill:not([hidden])) .conn { bottom: 64px; } }   /* above the approvals pill */
 body.stale .ws-list, body.stale #detail .detail-head .pill { opacity: .55; transition: opacity .3s; }
+
+/* Settings → Key policy; a pool key below it */
+.audit-group { border-top: 1px solid var(--line); padding: 6px 0; }
+.audit-group summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+.audit-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding: 6px 0 6px 14px; font-size: 13.5px; }
+.audit-row > div { min-width: 0; overflow-wrap: anywhere; }
+.audit-tag { flex: none; font-size: 11.5px; border-radius: 999px; padding: 1px 8px; border: 1px solid var(--line); }
+.audit-tag.ok { color: var(--ok); }
+.audit-tag.weak { color: var(--bad); border-color: var(--bad); }
+.audit-tag.exception { color: var(--warn); }
+.policy-weak { color: var(--bad); font-size: 12.5px; margin-top: 2px; }

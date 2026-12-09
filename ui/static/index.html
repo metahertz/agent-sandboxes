@@ -708,9 +708,8 @@
               <label><input type="radio" name="how" value="generate" checked> Generate a new key</label>
               <label><input type="radio" name="how" value="import"> Import a private key</label>
               <label>Type <select name="type">
-                <option value="ed25519">ed25519</option>
-                <option value="ecdsa">ECDSA P-521</option>
                 <option value="rsa">RSA 4096</option>
+                <option value="ecdsa">ECDSA P-521</option>
               </select></label>
             </div>
             <textarea name="private_key" rows="6" spellcheck="false" hidden placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
@@ -905,7 +904,7 @@
           <h2>Send a project from another machine</h2>
           <ol class="steps">
             <li>On that machine, get <a href="/download/export-claude-project" download>export-claude-project</a> (python3 and rsync; Linux or macOS).</li>
-            <li>Make a key there for uploads (<code>ssh-keygen -t ed25519 -f ~/.ssh/sandboxes-upload</code>) and add its <code>.pub</code> under <em>Upload keys</em> below. It can only rsync into the inbox.</li>
+            <li>Make a key there for uploads (<code>ssh-keygen -t rsa -b 4096 -f ~/.ssh/sandboxes-upload</code>) and add its <code>.pub</code> under <em>Upload keys</em> below. It can only rsync into the inbox.</li>
             <li>Run it from the project folder:</li>
           </ol>
           <pre class="snippet" id="import-snippet"></pre>
@@ -1001,7 +1000,7 @@
           <form id="bh-add" class="b-form">
             <div class="row">
               <label>Name <input name="name" placeholder="mac-mini" autocomplete="off" spellcheck="false"></label>
-              <label>Public key <span class="muted">(the one <code>install-worker</code> printed)</span> <input name="key" placeholder="ssh-ed25519 AAAA…" autocomplete="off" spellcheck="false"></label>
+              <label>Public key <span class="muted">(the one <code>install-worker</code> printed)</span> <input name="key" placeholder="ssh-rsa AAAA…" autocomplete="off" spellcheck="false"></label>
             </div>
             <div class="row"><button class="btn" type="submit">Add worker</button></div>
           </form>
@@ -1090,6 +1089,11 @@
         </section>
       </form>
       <form id="mon-form" class="settings-form">
+        <section class="card" id="keys-audit-card">
+          <div class="card-head"><h2>Key policy</h2><span class="pill" id="keys-audit-state">…</span></div>
+          <p class="hint">No 256-bit curve keys (P-256, Ed25519): TLS uses ECDSA P-384, SSH and the rest RSA-4096 with SHA-512 signatures. Every key this host makes, holds or pins is listed here. <em>Exceptions</em> are keys only made as P-256 or Ed25519 by their maker (passkeys, FIDO security keys, App Store Connect keys); <em>provider</em> keys are fixed by GitHub, Google or Apple.</p>
+          <div id="keys-audit"></div>
+        </section>
         <section class="card" id="ca-card" hidden>
           <div class="card-head"><h2>HTTPS certificate</h2>
             <a class="btn" href="/ca.crt" download="agent-sandboxes-ca.crt">Download CA certificate</a></div>
