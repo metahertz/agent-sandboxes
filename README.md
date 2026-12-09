@@ -790,7 +790,7 @@ with the commands filled in and downloads of the installers for another build ho
 host stays on this machine.
 
 ```
-Mac --ssh, worker key--> aio-buildjump@VPS --may only open 127.0.0.1:18422-->
+Mac --ssh, worker key + certificate--> aio-buildjump@VPS --may only open 127.0.0.1:18422-->
     --second reverse tunnel, run by the UI--> the build host's sshd (aiogit's forced commands)
 ```
 
@@ -801,18 +801,26 @@ Mac --ssh, worker key--> aio-buildjump@VPS --may only open 127.0.0.1:18422-->
   1. Tick *Let Macs on other networks build*. The UI opens a second tunnel to the VPS, carrying
      the build host's ssh port to the VPS's `127.0.0.1:18422`. It has its own ssh, so a VPS
      that isn't ready for it yet can't take sharing down.
-  2. Run the VPS script again (*Settings → Sharing relay*). The tunnel's key may now listen on
-     18422 too. The script adds the user `aio-buildjump` with each worker's key, which may
-     only open `127.0.0.1:18422`: no shell, no listening, nothing else
-     (`restrict,port-forwarding,permitopen=…` and a `Match` block with
-     `AllowTcpForwarding local`, `PermitListen none`; the script checks what sshd makes of it).
+  2. Run the VPS script again (*Settings → Sharing relay*), **once**. The tunnel's key may now
+     listen on 18422 too. The script adds the user `aio-buildjump`, which trusts one signing key
+     held by this host (`builds/jump_ca` in the secrets folder) instead of each Mac's key. A
+     certificate from it may only open `127.0.0.1:18422`: no shell, no listening, nothing else
+     (`cert-authority,principals="aio-buildjump",restrict,port-forwarding,permitopen=…` and a
+     `Match` block with `AllowTcpForwarding local`, `PermitListen none`; the script checks what
+     sshd makes of it).
   3. On the Mac, install the worker with the command the card shows. It passes `--jump
      aio-buildjump@<VPS>`, and `--known-hosts`: the VPS's and the build host's keys as this
      host pinned them, so the Mac never trusts a key on first contact. It also sets
      `--net-softnet` in `run_args`, keeping the VMs off that network's LAN.
-  4. Add the key it prints under *Mac workers*, and **run the VPS script again**. Do that
-     after every worker you add or remove: the jump account only knows the keys in the
-     script.
+  4. Add the key it prints under *Mac workers*. The worker's row then shows a command holding
+     its certificate: run it once on the Mac. Nothing changes on the VPS.
+- **Certificates:** signed for the worker's key, principal `aio-buildjump`, port forwarding
+  only, for 90 days. This host renews each one with 30 days left and hands it to the build
+  host; the worker picks it up over its connection (`jump-cert`) and keeps it next to its key
+  (`~/.aio-build/worker_ed25519-cert.pub`). **Removing a worker** stops it at the build host at
+  once; its certificate isn't renewed, so the VPS lets it reach port 18422 (and no further)
+  until that runs out. A Mac that is off for longer than its certificate needs the command from
+  its row again.
 - **On a slower or flakier link** (every worker does this, wherever it is):
   - It keeps one ssh connection for its polls, heartbeats, logs and git (`ControlMaster`).
   - It reopens the live log if the connection drops; lines from the gap are still in the
@@ -1124,7 +1132,8 @@ The VPS script:
     the installed key's fingerprint to compare with *Tunnel key* in Settings.
   - It's safe to run again, e.g. after changing the names.
 - **With Macs on other networks on** (*Build workers*), it also lets the tunnel's key listen on
-  18422, and sets up `aio-buildjump` for the Mac workers in the same way. See
+  18422, and sets up `aio-buildjump`, trusting the key that signs the Mac workers'
+  certificates, in the same way. Adding a Mac later needs no new run. See
   [Apple builds](#apple-builds).
 - **Installs Caddy** with a site for both names. Caddy gets Let's Encrypt
   certificates and passes the guest's address on in `X-Forwarded-For` (its default).

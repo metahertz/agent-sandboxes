@@ -1613,8 +1613,24 @@ async function loadBuildHost() {
     const facts = [hb.online ? "online" : hb.seen ? `offline, last seen ${when(hb.seen)}` : "never connected",
       hb.macos && `macOS ${hb.macos}`, hb.tart, hb.max_vms && `up to ${hb.max_vms} VM(s)`,
       hb.running?.length && `running ${hb.running.length}`, hb.image].filter(Boolean).join(" · ");
+    const jc = r.jumpCerts?.[n];
+    let certBox = null;
+    if (jc) {
+      // the Mac's VPS certificate: public, run once on the Mac (renewals come through the build host)
+      const cmd = `printf '%s\\n' '${jc.cert}' > ~/.aio-build/worker_ed25519-cert.pub && launchctl kickstart -k gui/$(id -u)/dev.agent-sandboxes.build-worker`;
+      const copy = el("button", { className: "btn", type: "button", textContent: "Copy" });
+      const code = el("code", { textContent: cmd });
+      copy.addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(cmd); bhMsg("Copied."); }
+        catch { getSelection().selectAllChildren(code); bhMsg("Selected: copy it with Ctrl+C / ⌘C."); }
+      });
+      certBox = el("details", { className: "bh-cert", open: !hb.seen },
+        el("summary", { textContent: `On a Mac elsewhere: its VPS certificate (until ${new Date(jc.expires * 1000).toLocaleDateString()})` }),
+        el("p", { className: "hint", textContent: "Run this once on the Mac. Later renewals reach it on their own." }),
+        el("div", { className: "bh-cmd" }, code, copy));
+    }
     return el("div", { className: "keyrow" },
-      el("div", {}, el("strong", { textContent: n }), el("div", { className: "muted", textContent: facts })), del);
+      el("div", { className: "bh-worker" }, el("strong", { textContent: n }), el("div", { className: "muted", textContent: facts }), certBox), del);
   });
   if (!rows.length) rows.push(el("p", { className: "muted", textContent: r.connected ? "No workers yet: add one below." : "Connect to the build host to see its workers." }));
   $("#bh-workers").replaceChildren(...rows);
@@ -1651,7 +1667,7 @@ $("#bh-remote").addEventListener("change", async (ev) => {
   box.disabled = true;
   try {
     await api("PUT", "builds/config", { host: f.host.value.trim(), port: Number(f.port.value || 22), remote: box.checked });
-    bhMsg(box.checked ? "On: run the VPS script again (Settings → Sharing relay), then install the Mac with the command below."
+    bhMsg(box.checked ? "On: run the VPS script again, once (Settings → Sharing relay), then install the Mac with the command below."
       : "Off: the build tunnel is closed. The VPS's jump account stays until you run the script again.");
   } catch (e) { box.checked = !box.checked; bhMsg(e.message, true); }
   box.disabled = false;
@@ -1677,7 +1693,7 @@ $("#bh-add").addEventListener("submit", async (ev) => {
   try {
     await api("POST", "builds/workers", { name: f.name.value.trim(), key: f.key.value.trim() });
     bhMsg(`Added ${f.name.value.trim()}. Start the worker on the Mac.`
-      + ($("#bh-remote").checked ? " For a Mac elsewhere, run the VPS script again (Settings → Sharing relay)." : ""));
+      + ($("#bh-remote").checked ? " For a Mac elsewhere, run its certificate command (under the worker) on the Mac." : ""));
     f.name.value = ""; f.key.value = "";
   } catch (e) { bhMsg(e.message, true); }
   loadBuildHost();

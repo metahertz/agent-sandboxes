@@ -991,10 +991,10 @@
           <label class="check"><input type="checkbox" id="bh-remote"> Let Macs on other networks build, through the VPS</label>
           <p class="hint" id="bh-remote-why" hidden></p>
           <div id="bh-remote-steps" hidden>
-            <p class="hint"><strong>1.</strong> Run the VPS script again (<a href="#~settings">Settings → Sharing relay</a>): it opens the build tunnel's port and adds the jump account with your workers' keys. <strong>Run it again after adding or removing a worker.</strong></p>
+            <p class="hint"><strong>1.</strong> Once: run the VPS script again (<a href="#~settings">Settings → Sharing relay</a>). It lets the VPS trust this host's signing key, so adding or removing a Mac later needs nothing on the VPS.</p>
             <p class="hint"><strong>2.</strong> On the Mac, after downloading the worker (step 2 above), install it with this command instead. It pins the VPS's and the build host's keys, and gives the VMs <code>--net-softnet</code> (off that network's LAN):</p>
             <div class="bh-cmd"><code id="bh-cmd-remote"></code> <button class="btn" type="button" data-copy>Copy</button></div>
-            <p class="hint"><strong>3.</strong> Add the key it prints under <em>Mac workers</em> below, then do step 1 again.</p>
+            <p class="hint"><strong>3.</strong> Add the key it prints under <em>Mac workers</em> below. The worker then shows a command with its VPS certificate: run that on the Mac. The certificate lasts 90 days and renews itself while the Mac is connected; a removed Mac's isn't renewed.</p>
           </div>
           <h3>Mac workers</h3>
           <div class="keylist" id="bh-workers"></div>

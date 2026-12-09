@@ -3729,9 +3729,10 @@ def build_bundle(top: str, files: list[str]) -> bytes:
     return buf.getvalue()
 
 
-def build_relay_keys() -> dict[str, str] | None:
-    """For the VPS script: the workers' keys while Macs elsewhere may build through it."""
-    return builds.pinned_worker_keys() if builds.config()["remote"] else None
+def build_relay_ca() -> str | None:
+    """For the VPS script: the key that signs the workers' certificates, while
+    Macs elsewhere may build through it."""
+    return builds.jump_ca_pub() if builds.config()["remote"] else None
 
 
 async def apply_build_relay():
@@ -3739,6 +3740,11 @@ async def apply_build_relay():
     c = builds.config()
     relay.build_target["to"] = builds.target() if c["remote"] and c["host"] else None
     await relay.build_tunnel.apply()
+    if c["remote"]:
+        try:
+            await builds.renew_jump_certs()
+        except (builds.BuildError, OSError) as e:
+            print(f"Apple builds: VPS certificates: {e}", flush=True)
 
 
 async def build_remote_status() -> dict:
@@ -3760,6 +3766,9 @@ async def builds_api(req: Request, parts: list[str], w):
         if parts == [] and m == "GET":
             return await send_json(w, {**builds.overview(), "publicKey": await builds.ensure_key(),
                                        "hostKey": builds.host_key(), "remote": await build_remote_status(),
+                                       "jumpCerts": {n: {"cert": c["cert"], "expires": c["expires"]}
+                                                     for n, c in builds.jump_certs().items()}
+                                       if builds.config()["remote"] else {},
                                        "workspaces": [x["WS_NAME"] for x in all_ws()
                                                       if load_policy(x["WS_NAME"])["builds"]]})
         if parts == ["config"] and m == "PUT":
@@ -5035,7 +5044,7 @@ async def sharing_status() -> dict:
             "desktop": cfg["desktop_origin"], "port": cfg["port"], "listening": bool(share_servers),
             "settings": env, "hostKey": await relay.pinned(), "publicKey": relay.public_key(),
             "tunnelKey": await relay.key_fingerprint(),
-            "tunnel": relay.tunnel.status(), "vpsScript": relay.vps_script(build_relay_keys()),
+            "tunnel": relay.tunnel.status(), "vpsScript": relay.vps_script(build_relay_ca()),
             "active": sum(1 for x in shares.listing() if x["active"])}
 
 
@@ -5857,7 +5866,7 @@ async def main():
     drop_ambient_caps()
     for addr in BIND:
         print(f"Agent Sandboxes UI on {SCHEME}://{addr}:{LISTEN_PORT}/", flush=True)
-    await asyncio.gather(renew_daily(), backup_scheduler(), proxyd_startup(), shares.expiry_watch(), chat_watch(),
+    await asyncio.gather(renew_daily(), backup_scheduler(), builds.renew_jump_certs_daily(), proxyd_startup(), shares.expiry_watch(), chat_watch(),
                          *(s.serve_forever() for s in servers + ([mcp_server] if mcp_server else [])))
 
 

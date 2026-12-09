@@ -543,9 +543,7 @@ def pin_worker_key(name: str, key: str | None):
     tmp.replace(WORKER_KEYS)
 
 
-async def seal_recipients() -> dict[str, str]:
-    """Workers whose seal key is signed by their ssh key (as pinned here)."""
-    import applesign
+async def synced_worker_keys() -> dict:
     pinned = pinned_worker_keys()
     missing = [w["name"] for w in monitor.workers() if w["name"] not in pinned]
     if missing:          # added before keys were pinned here: take the build host's once
@@ -553,6 +551,121 @@ async def seal_recipients() -> dict[str, str]:
             if k["name"] in missing:
                 pin_worker_key(k["name"], k["key"])
         pinned = pinned_worker_keys()
+    return pinned
+
+
+# ---------------------------------------------------------------- the VPS's jump account: certificates
+# A Mac on another network gets through the sharing relay's VPS with its worker
+# key and a certificate this host signs. The VPS trusts the signing key once
+# (the VPS script), so adding a Mac needs nothing on the VPS. The certificate
+# only lets that account forward to the build tunnel's port; the build host
+# still checks the worker's own key. A removed worker's certificate isn't
+# renewed: it stops working at the VPS when it expires.
+JUMP_CA = BUILDS_DIR / "jump_ca"             # ed25519; its .pub goes in the VPS script
+JUMP_CERTS = BUILDS_DIR / "jump_certs.json"  # {name: {key, cert, expires, pushed}}
+JUMP_PRINCIPAL = "aio-buildjump"             # = relay.JUMP_USER
+CERT_DAYS, RENEW_DAYS = 90, 30
+CERT_RE = re.compile(r"^ssh-ed25519-cert-v01@openssh\.com [A-Za-z0-9+/]+=* ?[A-Za-z0-9 _.@-]{0,100}$")
+
+
+def jump_ca_pub(create: bool = True) -> str:
+    """The signing key's public half ("type base64 comment"); made on first use."""
+    if not JUMP_CA.is_file() and create:
+        BUILDS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        subprocess_run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "agent-sandboxes build CA", "-f", str(JUMP_CA)])
+    try:
+        return JUMP_CA.with_suffix(".pub").read_text().strip()
+    except OSError:
+        return ""
+
+
+def subprocess_run(cmd: list[str], **kw):
+    import subprocess
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=30, **kw)
+    if p.returncode != 0:
+        raise BuildError(f"{cmd[0]}: {(p.stderr or p.stdout).strip()[:300]}")
+    return p
+
+
+def jump_certs() -> dict:
+    try:
+        return json.loads(JUMP_CERTS.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_jump_certs(certs: dict):
+    BUILDS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = JUMP_CERTS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(certs, indent=1) + "\n")
+    tmp.chmod(0o600)
+    tmp.replace(JUMP_CERTS)
+
+
+def sign_jump_cert(name: str, key: str) -> dict:
+    """A certificate for the worker's key: principal aio-buildjump, port
+    forwarding only (the VPS's own line also limits it to the build port)."""
+    import tempfile
+    jump_ca_pub()
+    with tempfile.TemporaryDirectory(dir=BUILDS_DIR) as d:
+        pub = Path(d) / "k.pub"
+        pub.write_text(f"{key} aio-worker-{name}\n")
+        subprocess_run(["ssh-keygen", "-q", "-s", str(JUMP_CA), "-I", f"aio-worker-{name}", "-n", JUMP_PRINCIPAL,
+                        "-V", f"-10m:+{CERT_DAYS}d", "-O", "clear", "-O", "permit-port-forwarding",
+                        "-O", "force-command=/bin/false", str(pub)])
+        cert = (Path(d) / "k-cert.pub").read_text().strip()
+    return {"key": key, "cert": cert, "expires": int(time.time()) + CERT_DAYS * 86400, "pushed": False}
+
+
+async def renew_jump_certs() -> dict:
+    """Sign (or renew) a certificate for every worker while Macs elsewhere may
+    build, and hand each to the build host, where the worker picks it up over
+    its working connection. Returns the certificates."""
+    certs = jump_certs()
+    if not config()["remote"]:
+        return certs
+    keys = await synced_worker_keys() if monitor.connected else pinned_worker_keys()
+    changed = False
+    for name in [n for n in certs if n not in keys]:
+        certs.pop(name)
+        changed = True
+    for name, key in keys.items():
+        c = certs.get(name)
+        if not c or c.get("key") != key or c.get("expires", 0) - time.time() < RENEW_DAYS * 86400:
+            certs[name] = await asyncio.to_thread(sign_jump_cert, name, key)
+            changed = True
+    if changed:
+        save_jump_certs(certs)
+    if monitor.connected:
+        for name, c in certs.items():
+            if c.get("pushed"):
+                continue
+            try:
+                await call_json("jump-cert", name, input=c["cert"].encode())
+                c["pushed"] = True
+                changed = True
+            except BuildError as e:          # an older aio-buildd: the Mac keeps the cert it has
+                print(f"Apple builds: couldn't hand {name}'s VPS certificate to the build host: {e}", flush=True)
+                break
+        if changed:
+            save_jump_certs(certs)
+    return certs
+
+
+async def renew_jump_certs_daily():
+    await asyncio.sleep(60)
+    while True:
+        try:
+            await renew_jump_certs()
+        except (BuildError, OSError) as e:
+            print(f"Apple builds: VPS certificates: {e}", flush=True)
+        await asyncio.sleep(6 * 3600)
+
+
+async def seal_recipients() -> dict[str, str]:
+    """Workers whose seal key is signed by their ssh key (as pinned here)."""
+    import applesign
+    pinned = await synced_worker_keys()
     out = {}
     for w in monitor.workers():
         if w.get("seal") and w["name"] in pinned and await asyncio.to_thread(
@@ -649,6 +762,7 @@ async def add_worker(name: str, key: str):
         raise BuildError("Worker name: lowercase letters, digits and -")
     await call_json("add-worker", name, input=key.strip().encode())
     pin_worker_key(name, key)
+    await renew_jump_certs()           # a Mac elsewhere: its certificate for the VPS
 
 
 async def remove_worker(name: str):
@@ -656,6 +770,9 @@ async def remove_worker(name: str):
         raise BuildError("bad worker name")
     await call_json("remove-worker", name)
     pin_worker_key(name, None)
+    certs = jump_certs()
+    if certs.pop(name, None):
+        save_jump_certs(certs)
 
 
 # ---------------------------------------------------------------- into the workspace

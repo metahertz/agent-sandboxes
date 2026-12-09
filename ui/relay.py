@@ -12,10 +12,13 @@ it drops, so it is up whenever the UI is.
 The same VPS can carry Apple builds for Macs on other networks (Build
 workers → Apple builds): a second tunnel forwards the build host's ssh port
 to the VPS's 127.0.0.1:BUILD_PORT, and each Mac reaches it through a jump
-account that may open that one port and nothing else, with its own worker
-key. The VPS passes ssh along; it never sees the code or the results.
+account that may open that one port and nothing else. The VPS trusts one
+signing key (ui/builds.py JUMP_CA) instead of each Mac's key, so adding a Mac
+needs nothing there: each worker key gets a certificate from this host
+(renewed through the build host). The VPS passes ssh along; it never sees
+the code or the results.
 
-  Mac --ssh (worker key)--> aio-buildjump@VPS --permitopen 127.0.0.1:BUILD_PORT-->
+  Mac --ssh (worker key + certificate)--> aio-buildjump@VPS --permitopen 127.0.0.1:BUILD_PORT-->
       --reverse SSH tunnel (run by the UI)--> the build host's sshd (aiogit's forced commands)
 """
 
@@ -273,26 +276,29 @@ echo "Keys installed for {u}: $(ssh-keygen -lf {keys} | cut -d' ' -f2 | tr '\\n'
 """
 
 
-def vps_script(build_keys: dict[str, str] | None = None) -> str:
-    """build_keys: while Macs elsewhere may build through the VPS, {worker name: its ssh key}."""
+def vps_script(build_ca: str | None = None) -> str:
+    """build_ca: while Macs elsewhere may build through the VPS, the public key
+    that signs their certificates (Build workers): the VPS trusts it once."""
     cfg, pub = settings(), public_key()
     if not cfg["shareHost"] or not pub:
         return ""
     names = cfg["shareHost"] + (f", {cfg['desktopHost']}" if cfg["desktopHost"] else "")
     u, p = RELAY_USER, shares.RELAY_PORT
-    listen = [p] + ([BUILD_PORT] if build_keys is not None else [])
+    listen = [p] + ([BUILD_PORT] if build_ca is not None else [])
     user_part = vps_user_part(
         u, "1. A user that may only open the tunnels: no shell, no other forwards.",
         ["restrict,port-forwarding," + ",".join(f'permitlisten="127.0.0.1:{x}"' for x in listen)
          + f',command="/bin/false" {pub}'],
         ["AllowTcpForwarding remote", "PermitListen " + " ".join(f"127.0.0.1:{x}" for x in listen)], "remote")
-    if build_keys is not None:
-        lines = [f'restrict,port-forwarding,permitopen="127.0.0.1:{BUILD_PORT}",command="/bin/false" {k}  # {n}'
-                 for n, k in sorted(build_keys.items())] or ["# no Mac workers yet: add them in Build workers, then run this again"]
+    if build_ca is not None:
+        ca = " ".join(build_ca.split()[:2])
+        lines = [f'cert-authority,principals="{JUMP_USER}",restrict,port-forwarding,'
+                 f'permitopen="127.0.0.1:{BUILD_PORT}",command="/bin/false" {ca} agent-sandboxes-build-ca']
         user_part += "\n" + vps_user_part(
             JUMP_USER, f"1b. Mac build workers' way to the build host: they may only open 127.0.0.1:{BUILD_PORT}"
-            " (the build tunnel), with their worker keys. Run this again after adding a worker.",
-            lines, ["AllowTcpForwarding local", f"PermitOpen 127.0.0.1:{BUILD_PORT}", "PermitListen none"], "local")
+            " (the build tunnel), with a certificate this host signs for each worker. Adding a Mac needs"
+            " nothing here.", lines, ["AllowTcpForwarding local", f"PermitOpen 127.0.0.1:{BUILD_PORT}",
+                                      "PermitListen none"], "local")
     caddy = caddy_cloudflare(names, p) if cfg["cloudflare"] else f"""# 2. Caddy: HTTPS for {names} (Let's Encrypt), to the tunnel (it sets X-Forwarded-For itself)
 command -v caddy >/dev/null 2>&1 || {{ apt-get update && apt-get install -y caddy; }}
 cat > /etc/caddy/aio-share.caddy <<'CADDY'

@@ -15,11 +15,13 @@ Keys and what each may do:
         whose message is the job, checked here) and release/<name>
       status, watch, log, result, file, cancel, abandon, workers,
       add-worker, remove-worker, seal (an export job's keys, sealed for the
-      workers, before its tag)
+      workers, before its tag), jump-cert (a worker's certificate for the
+      sharing relay's VPS, signed by the UI)
   restrict,command="aio-buildd shell worker <name>" a Mac build worker
       fetch any repo; push only refs/results/<id> of a job it claimed
       next (claim the oldest queued job), progress, heartbeat, artifact,
-      seal-key (its public seal key, signed with its ssh key), and for an
+      seal-key (its public seal key, signed with its ssh key), jump-cert
+      (its current VPS certificate, so a renewal reaches it), and for an
       export job it claimed: seal, source (the archive it exports)
 
 Every repo refuses deletions and non-fast-forward pushes, and fsck-checks
@@ -31,7 +33,8 @@ what it receives. Layout under $AIO_BUILDD_BASE (default: this user's home):
   logs/<ws>/<id>.log      the live log, as the worker sends it
   artifacts/<ws>/<id>/    larger outputs (an .xcarchive, zipped)
   state/claims/<ws>/<id>.json, state/cancel/<ws>/<id>, state/abandon/<ws>/<id>
-  state/workers/<name>.json  the last heartbeat; <name>.seal.json its seal key
+  state/workers/<name>.json  the last heartbeat; <name>.seal.json its seal key;
+                          <name>.jumpcert its VPS certificate (a public cert)
   state/seals/<ws>/<id>   an export job's signing keys, encrypted for the
                           workers' seal keys (the UI checks those against the
                           workers' ssh keys, not this host); deleted when the
@@ -539,6 +542,30 @@ def cmd_seal_key(worker: str):
     emit({"ok": True})
 
 
+CERT_RE = re.compile(r"^ssh-ed25519-cert-v01@openssh\.com [A-Za-z0-9+/]+=* ?[A-Za-z0-9 _.@-]{0,100}$")
+
+
+def cmd_jump_cert_put(name: str):
+    if not WORKER_RE.match(name):
+        die("bad worker name")
+    cert = sys.stdin.read(16384).strip()
+    if not CERT_RE.match(cert):
+        die("that isn't an ssh-ed25519 certificate")
+    (STATE / "workers").mkdir(parents=True, exist_ok=True)
+    p = STATE / "workers" / f"{name}.jumpcert"
+    tmp = p.with_name(f".{name}.jumpcert.tmp")
+    tmp.write_text(cert + "\n")
+    tmp.rename(p)
+    emit({"ok": True})
+
+
+def cmd_jump_cert_get(worker: str):
+    try:
+        sys.stdout.write((STATE / "workers" / f"{worker}.jumpcert").read_text())
+    except OSError:
+        pass
+
+
 def cmd_next(worker: str):
     """Claim the oldest queued job, atomically (a create-only ref)."""
     queued = []
@@ -658,6 +685,7 @@ def cmd_remove_worker(name: str):
     write_keys([x for x in key_lines() if marker not in x])
     (STATE / "workers" / f"{name}.json").unlink(missing_ok=True)
     (STATE / "workers" / f"{name}.seal.json").unlink(missing_ok=True)
+    (STATE / "workers" / f"{name}.jumpcert").unlink(missing_ok=True)
     bump()
     emit({"ok": True})
 
@@ -698,10 +726,10 @@ UI_CMDS = {"status": (0, lambda: emit(status())), "watch": (0, cmd_watch), "log"
            "cancel": (2, lambda ws, j: flag("cancel", ws, j)), "abandon": (2, lambda ws, j: flag("abandon", ws, j)),
            "workers": (0, lambda: emit({"workers": workers_state()})), "worker-keys": (0, cmd_worker_keys),
            "add-worker": (1, cmd_add_worker), "remove-worker": (1, cmd_remove_worker),
-           "seal": (2, cmd_seal_put), "version": (0, lambda: emit({"version": file_version()}))}
+           "seal": (2, cmd_seal_put), "jump-cert": (1, cmd_jump_cert_put), "version": (0, lambda: emit({"version": file_version()}))}
 WORKER_CMDS = {"next": (0, cmd_next), "progress": (2, cmd_progress), "heartbeat": (0, cmd_heartbeat),
                "artifact": (3, cmd_artifact), "seal": (2, cmd_seal_get), "source": (2, cmd_source),
-               "seal-key": (0, cmd_seal_key)}
+               "seal-key": (0, cmd_seal_key), "jump-cert": (0, cmd_jump_cert_get)}
 
 
 def shell(role: str, worker: str = ""):

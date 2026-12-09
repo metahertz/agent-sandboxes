@@ -50,7 +50,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "4"
+VERSION = "5"
 CONFIG = Path(os.environ.get("AIO_BUILD_CONFIG", "~/.aio-build/config.json")).expanduser()
 DEFAULTS = {
     "name": "", "host": "", "port": 22,
@@ -290,9 +290,32 @@ class Worker:
                     f.write(t.extractfile(m).read())
 
     # ------------------------------------------------------------ loop
+    def jump_cert(self):
+        """Through the VPS: keep the certificate the UI renews (via the build
+        host) next to the key, where ssh picks it up for the next connection."""
+        cert = self.ssh("jump-cert").decode(errors="replace").strip()
+        if not re.fullmatch(r"ssh-ed25519-cert-v01@openssh\.com [A-Za-z0-9+/]+=* ?[A-Za-z0-9 _.@-]{0,100}", cert):
+            return
+        path = Path(self.cfg["key"]).expanduser().with_name(Path(self.cfg["key"]).name + "-cert.pub")
+        try:
+            if path.read_text().strip() == cert:
+                return
+        except OSError:
+            pass
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(cert + "\n")
+        tmp.replace(path)
+        log("VPS certificate renewed")
+
     def heartbeat_loop(self):
-        sealed_at = 0.0
+        sealed_at = cert_at = 0.0
         while True:
+            if self.cfg["jump"] and time.time() - cert_at > 6 * 3600:
+                cert_at = time.time()
+                try:
+                    self.jump_cert()
+                except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                    log(f"couldn't check the VPS certificate: {e}")
             if time.time() - sealed_at > 600:
                 try:
                     self.ssh("seal-key", input=json.dumps(self.seal_key()).encode())
