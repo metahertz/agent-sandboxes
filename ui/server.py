@@ -26,6 +26,7 @@ import contextlib
 import ctypes
 import datetime
 import fcntl
+import gzip
 import grp
 import hashlib
 import hmac
@@ -322,8 +323,48 @@ async def respond(w: asyncio.StreamWriter, status: int, body: bytes | str = b"",
     await w.drain()
 
 
+# Static files: compressed once per change and revalidated by ETag, so a reload
+# doesn't fetch ~560 KB again (most of it xterm.js), nor a phone over a slow link.
+_static_cache: dict[Path, tuple] = {}
+
+
+def static_entry(path: Path) -> tuple[str, bytes, bytes | None]:
+    st = path.stat()
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _static_cache.get(path)
+    if hit and hit[0] == key:
+        return hit[1:]
+    raw = path.read_bytes()
+    etag = '"' + hashlib.sha256(raw).hexdigest()[:20] + '"'
+    gz = gzip.compress(raw, 6, mtime=0) if len(raw) > 1024 else None
+    _static_cache[path] = (key, etag, raw, gz)
+    return etag, raw, gz
+
+
+async def serve_static(req: "Request", w, path: Path, headers: dict):
+    ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    if ctype.startswith("text/") or ctype.endswith("javascript"):
+        ctype += "; charset=utf-8"
+    etag, raw, gz = static_entry(path)
+    hdrs = {**headers, "ETag": etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding"}
+    if etag in [t.strip() for t in req.headers.get("if-none-match", "").split(",")]:
+        head = "HTTP/1.1 304 Not Modified\r\n" + "".join(
+            f"{k}: {v}\r\n" for k, v in {"Connection": "close", **SECURITY_HEADERS, **hdrs}.items())
+        w.write(head.encode("latin-1") + b"\r\n")
+        return await w.drain()
+    if gz is not None and "gzip" in req.headers.get("accept-encoding", ""):
+        return await respond(w, 200, gz, ctype, {**hdrs, "Content-Encoding": "gzip"})
+    await respond(w, 200, raw, ctype, hdrs)
+
+
+# The page's version: an open page that sees it change (the UI restarted after
+# an update) offers a reload.
+PAGE_VERSION = hashlib.sha256(b"".join(
+    (STATIC / f).read_bytes() for f in ("index.html", "app.js", "style.css"))).hexdigest()[:12]
+
+
 async def send_json(w, obj, status: int = 200):
-    await respond(w, status, json.dumps(obj), "application/json")
+    await respond(w, status, json.dumps(obj), "application/json", {"X-AIO-UI": PAGE_VERSION})
 
 
 async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
@@ -502,7 +543,11 @@ async def handle_ui(req: Request, reader, w):
             return
         if length:
             req.body = await reader.readexactly(length)
-        await api(req, w)
+        try:
+            await api(req, w)
+        finally:
+            if req.method != "GET":
+                status_changed()        # the next status poll sees what this did
         return
 
     if req.path == "/download/export-claude-project" and req.method == "GET":
@@ -514,11 +559,7 @@ async def handle_ui(req: Request, reader, w):
     path = (STATIC / rel).resolve()
     if req.method == "GET" and path.is_file() and path.is_relative_to(STATIC.resolve()) \
             and path.name != "login.html":
-        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        if ctype.startswith("text/") or ctype.endswith("javascript"):
-            ctype += "; charset=utf-8"
-        await respond(w, 200, path.read_bytes(), ctype,
-                      {"Content-Security-Policy": ui_csp(req), "X-Frame-Options": "DENY"})
+        await serve_static(req, w, path, {"Content-Security-Policy": ui_csp(req), "X-Frame-Options": "DENY"})
     else:
         await respond(w, 404, "Not found\n")
 
@@ -545,7 +586,7 @@ async def api(req: Request, w):
         return await inbox_api(req, parts[1:], w)
 
     if parts == ["workspaces"] and m == "GET":
-        return await send_json(w, await status_all())
+        return await send_json(w, await status_cached())
     if parts == ["workspaces"] and m == "POST":
         return await create_ws(req, w)
 
@@ -782,13 +823,29 @@ async def vm_api(ws: dict[str, str], action: list[str], m: str, w):
     return None
 
 
-async def status_all() -> list[dict]:
-    _, ps, _ = await run("docker", "ps", "-a", "--filter", "name=^aio-",
-                         "--format", "{{.Names}}\t{{.State}}\t{{.Status}}")
-    states = {}
-    for line in ps.splitlines():
-        n, state, detail = (line.split("\t") + ["", ""])[:3]
-        states[n] = (state, detail)
+# Every open tab polls GET /api/workspaces each 4 s: one run serves the calls
+# that arrive while it's under way or within STATUS_TTL of it, and any change
+# made through the API (start, stop, a policy save...) starts a fresh one.
+STATUS_TTL = 1.5
+_status = {"task": None, "at": 0.0, "gen": 0, "gen_at": -1}     # at: when the last run finished
+
+
+def status_changed():
+    _status["gen"] += 1
+
+
+async def status_cached() -> list[dict]:
+    t = _status["task"]
+    if (t is None or _status["gen_at"] != _status["gen"]
+            or t.done() and (t.cancelled() or t.exception() is not None
+                             or time.monotonic() - _status["at"] >= STATUS_TTL)):
+        _status["gen_at"] = _status["gen"]
+        t = _status["task"] = asyncio.ensure_future(status_all())
+        t.add_done_callback(lambda _: _status.update(at=time.monotonic()))
+    return await asyncio.shield(t)      # a tab that goes away doesn't cancel it for the others
+
+
+async def tmux_panes() -> tuple[dict, dict, dict]:
     # @aio_bell: when the pane last rang the bell (tmux.conf's alert-bell hook),
     # which Claude does when it finishes or needs you (claude-in's hooks)
     _, panes, _ = await run(*TMUX, "list-panes", "-a", "-F",
@@ -807,9 +864,19 @@ async def status_all() -> list[dict]:
     for n, t in seen.items():
         c = changed.get(n, 0)
         t.update(activity=c, idle=max(0, now - c) if c else None)
-    vms = await vm_states()
+    return claude, seen, live
+
+
+async def status_all() -> list[dict]:
+    # docker, tmux and systemctl at once: the slowest, not their sum
+    (_, ps, _), (claude, seen, _), vms, gateways = await asyncio.gather(
+        run("docker", "ps", "-a", "--filter", "name=^aio-", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}"),
+        tmux_panes(), vm_states(), gateway_states())
+    states = {}
+    for line in ps.splitlines():
+        n, state, detail = (line.split("\t") + ["", ""])[:3]
+        states[n] = (state, detail)
     guests = shares.connected_by_workspace()
-    gateways = await gateway_states()
     waiting: dict[str, int] = {}
     if any(load_policy(ws.get("WS_NAME", ""))["network"].get("ask") for ws in all_ws()):
         for x in (await proxyd({"op": "approvals"}, timeout=3)).get("approvals", []):
@@ -4809,12 +4876,8 @@ async def handle_share(req: Request, reader, w):
                                                                  s["expires"] - shares.now())})
     if m == "GET" and (path in ("/", "/index.html") or path in SHARE_STATIC):
         rel = "guest.html" if path in ("/", "/index.html") else path.removeprefix("/static/")
-        f = STATIC / rel
-        ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
-        if ctype.startswith("text/") or ctype.endswith("javascript"):
-            ctype += "; charset=utf-8"
-        return await respond(w, 200, f.read_bytes(), ctype,
-                             {"Content-Security-Policy": share_csp(cfg), "X-Frame-Options": "DENY"})
+        return await serve_static(req, w, STATIC / rel,
+                                  {"Content-Security-Policy": share_csp(cfg), "X-Frame-Options": "DENY"})
 
     s = shares.guest(req.cookies().get(shares.COOKIE, ""))
     if s and is_dormant(load_ws(s["workspace"])):

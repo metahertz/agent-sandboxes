@@ -24,13 +24,29 @@ const shareSeen = { guests: "" };   // the Share tab reloads when its workspace'
 
 // ------------------------------------------------------------------ API
 
-async function api(method, path, body) {
+class NetError extends Error {}     // the host didn't answer (vs. answered with an error)
+
+async function api(method, path, body, { timeout = 0 } = {}) {
   const opts = { method, headers: { "X-Requested-With": "sbui" } };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  const res = await fetch(`/api/${path}`, opts);
+  const ctl = timeout ? new AbortController() : null;
+  const timer = ctl && setTimeout(() => ctl.abort(), timeout);
+  if (ctl) opts.signal = ctl.signal;
+  let res;
+  try {
+    res = await fetch(`/api/${path}`, opts);
+  } catch (e) {
+    const err = new NetError(e.name === "AbortError" ? `The host didn't answer in ${timeout / 1000} s`
+      : navigator.onLine === false ? "You're offline" : "Can't reach the host");
+    if (!timeout) setTimeout(refresh, 0);    // an action failed: the poll checks now, and says so up top
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+  noteVersion(res.headers.get("x-aio-ui"));
   if (res.status === 401) { location.reload(); throw new Error("Signed out"); }
   const data = res.headers.get("content-type")?.includes("json") ? await res.json() : { error: await res.text() };
   if (!res.ok || data.ok === false) {
@@ -76,12 +92,97 @@ const GATEWAY_TONE = { running: "ok", failed: "bad" };
 const AGENT_NAME = { claude: "Claude", hermes: "Hermes" };
 const agentName = (w) => AGENT_NAME[w?.agent] || "Claude";
 
-async function refresh() {
-  try {
-    state.workspaces = await api("GET", "workspaces");
-  } catch (e) {
-    return;
+// ------------------------------------------------------------------ connection
+// The status poll doubles as the connection check: a notice (#conn) says
+// when the host stops answering, counts down to the next try, and says when
+// it's back (and whether the UI was updated meanwhile, e.g. by update-host).
+
+const POLL_MS = 4000;
+const conn = { loaded: false, fails: 0, since: 0, err: "", next: 0, timer: null, tick: null,
+  busy: false, again: false, version: null, updated: false, okTimer: null };
+
+function noteVersion(v) {
+  if (!v) return;
+  if (conn.version && v !== conn.version) conn.updated = true;
+  conn.version ||= v;
+}
+
+function schedulePoll(ms) {
+  clearTimeout(conn.timer);
+  conn.next = Date.now() + ms;
+  conn.timer = setTimeout(refresh, ms);
+}
+
+function connLost(e) {
+  if (!conn.fails) conn.since = Date.now();
+  conn.fails += 1;
+  conn.err = e instanceof NetError ? e.message : `The host answered with an error (${e.message})`;
+  document.body.classList.add("stale");
+  renderConn();
+}
+
+function connOk() {
+  const was = conn.fails > 0;
+  conn.fails = 0;
+  conn.loaded = true;
+  document.body.classList.remove("stale");
+  if (was) {
+    clearTimeout(conn.okTimer);
+    conn.okTimer = setTimeout(() => { conn.okTimer = null; renderConn(); }, 3000);
   }
+  renderConn();
+}
+
+const hhmm = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+function renderConn() {
+  const box = $("#conn");
+  let tone = "", text = "", retry = false;
+  if (conn.updated) {
+    tone = "ok"; text = "This page was updated on the host.";
+  } else if (conn.fails && (conn.fails >= 3 || navigator.onLine === false || !conn.loaded)) {
+    const secs = Math.max(0, Math.ceil((conn.next - Date.now()) / 1000));
+    tone = "bad"; retry = true;
+    text = `${navigator.onLine === false ? "You're offline" : conn.err}${conn.loaded ? ` (since ${hhmm(conn.since)})` : ""}. `
+      + (conn.busy ? "Trying…" : `Trying again in ${secs} s.`);
+  } else if (conn.fails) {
+    tone = "warn"; text = "Connection to the host lost. Reconnecting…";
+  } else if (conn.okTimer) {
+    tone = "ok"; text = "Connected again.";
+  }
+  box.hidden = !text;
+  box.className = `conn ${tone}`;
+  $("#conn-msg").textContent = text;
+  $("#conn-retry").hidden = !retry;
+  $("#conn-reload").hidden = !conn.updated;
+  // the countdown ticks while the host is down
+  if (retry && !conn.tick) conn.tick = setInterval(renderConn, 1000);
+  if (!retry && conn.tick) { clearInterval(conn.tick); conn.tick = null; }
+  if (!conn.loaded && conn.fails) $("#ws-list").replaceChildren(el("p", { className: "ws-empty", textContent: "Waiting for the host…" }));
+}
+
+async function refresh() {
+  if (conn.busy) { conn.again = true; return; }     // one at a time; an action's refresh runs after
+  conn.busy = true;
+  clearTimeout(conn.timer);
+  let list;
+  try {
+    list = await api("GET", "workspaces", undefined, { timeout: 15000 });
+  } catch (e) {
+    connLost(e);
+  } finally {
+    conn.busy = false;
+  }
+  if (!list) {
+    conn.again = false;
+    // back off while it's down: 2, 4, 8, then every 15 s
+    schedulePoll(Math.min(2000 * 2 ** (conn.fails - 1), 15000));
+    return renderConn();
+  }
+  schedulePoll(conn.again ? 0 : POLL_MS);
+  conn.again = false;
+  state.workspaces = list;
+  connOk();
   if (state.selected && !current()) state.selected = null;
   noteSeen();
   renderList();
@@ -750,7 +851,7 @@ $$(".tabs [role=tab]").forEach((b) => b.addEventListener("click", () => selectTa
 
 // ------------------------------------------------------------------ terminal
 
-const term = { xterm: null, fit: null, sock: null, for: null, retry: 0, timer: null };
+const term = { xterm: null, fit: null, sock: null, for: null, retry: 0, timer: null, slow: null };
 
 function initXterm() {
   if (term.xterm) return;
@@ -818,11 +919,14 @@ function ensureTerm(w) {
   const q = `cols=${term.xterm.cols}&rows=${term.xterm.rows}`;
   const sock = new WebSocket(`${proto}://${location.host}/ws/term/${encodeURIComponent(w.name)}?${q}`);
   sock.binaryType = "arraybuffer";
-  sock.onopen = () => { term.retry = 0; fitTerm(); term.xterm.focus(); };
+  clearTimeout(term.slow);
+  term.slow = setTimeout(() => { if (term.sock === sock && sock.readyState === WebSocket.CONNECTING) termConn("Connecting to the terminal…"); }, 700);
+  sock.onopen = () => { term.retry = 0; termConn(""); fitTerm(); term.xterm.focus(); };
   sock.onmessage = (ev) => term.xterm.write(typeof ev.data === "string" ? ev.data : new Uint8Array(ev.data));
   sock.onclose = () => {
     if (term.sock !== sock) return;
     term.sock = null;
+    termConn("Lost the connection to the terminal. Reconnecting…");
     const cur = current();
     // Reconnect if the session still exists (e.g. network blip), with backoff.
     if (cur && cur.name === term.for && cur.claude !== "stopped" && state.tab === "claude" && term.retry < 5) {
@@ -833,7 +937,15 @@ function ensureTerm(w) {
   term.sock = sock;
 }
 
+// Over the terminal while its socket is down (the agent's own state: #term-overlay)
+function termConn(text) {
+  clearTimeout(term.slow);
+  $("#term-conn").hidden = !text;
+  $("#term-conn-msg").textContent = text;
+}
+
 function disconnectTerm() {
+  termConn("");
   clearTimeout(term.timer);
   const s = term.sock;
   term.sock = null;
@@ -3728,5 +3840,12 @@ if (state.view in PAGE_LOAD) PAGE_LOAD[state.view]();
 loadFeatures();
 googleReturn();
 refresh();
-setInterval(refresh, 4000);
+setTimeout(() => { if (!conn.loaded && !conn.fails) { $("#conn").hidden = false; $("#conn").className = "conn";
+  $("#conn-msg").textContent = "Connecting to the host…"; } }, 800);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+window.addEventListener("online", () => refresh());
+window.addEventListener("offline", () => { connLost(new NetError("You're offline")); });
+$("#conn-retry").addEventListener("click", () => refresh());
+$("#conn-reload").addEventListener("click", () => location.reload());
+
+$("#term-conn-retry").addEventListener("click", () => { term.retry = 0; term.for = null; refresh(); });
