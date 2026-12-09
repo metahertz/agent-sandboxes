@@ -374,6 +374,19 @@ def container_profile_path(name: str) -> Path:
     return WS_ROOT / f"{name}.container-profile.json"
 
 
+NONO_BUILT = Path("/usr/local/bin/nono.built")       # bin/build-nono --install: tag, commit, patches
+
+
+def nono_p384() -> bool:
+    """The installed nono has patch 0002 (P-384 interception, loads a P-384 CA).
+    Released nono loads a persisted CA as P-256 only, so the container proxies'
+    CAs stay P-256 until it's installed."""
+    try:
+        return "p384" in NONO_BUILT.read_text()
+    except OSError:
+        return False
+
+
 def container_ca_paths(name: str) -> tuple[Path, Path]:
     """The container proxy's CA certificate and key (made by the UI)."""
     return CONTAINER_PROXY_SECRETS / f"{name}.ca.crt", CONTAINER_PROXY_SECRETS / f"{name}.ca.key"

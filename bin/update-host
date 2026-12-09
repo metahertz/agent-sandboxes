@@ -85,6 +85,13 @@ if changed nono.lock bin/install-nono; then
   bin/install-nono || note "nono wasn't updated; run bin/install-nono again later"
 fi
 
+# nono built here with our patches (bin/build-nono --install): new patches need a rebuild
+if [[ -e /usr/local/bin/nono.built ]] && changed nono/patches; then
+  note "nono's patches changed (e.g. 0002: P-384 for the key policy): bin/build-nono --install (about 20 min)"
+elif [[ ! -e /usr/local/bin/nono.built ]] && changed nono/patches; then
+  note "The key policy's P-384 TLS interception needs nono built with our patches: bin/build-nono --install"
+fi
+
 # nono's profile and hook, as the install copies them
 for prof in claude-browser hermes-sandbox; do
   if [[ -d ~/.config/nono/profiles ]] && \

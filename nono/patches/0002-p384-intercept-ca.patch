@@ -1,0 +1,100 @@
+diff --git a/crates/nono-proxy/src/tls_intercept/acceptor.rs b/crates/nono-proxy/src/tls_intercept/acceptor.rs
+index 3932ef9..72f90f6 100644
+--- a/crates/nono-proxy/src/tls_intercept/acceptor.rs
++++ b/crates/nono-proxy/src/tls_intercept/acceptor.rs
+@@ -34,8 +34,10 @@ pub fn build_server_config(
+     cert_cache: Arc<CertCache>,
+     enable_h2: bool,
+ ) -> Result<Arc<ServerConfig>> {
+-    let mut config =
+-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
++    // agent-sandboxes key policy: P-384 key exchange only (no X25519 / P-256)
++    let mut provider = rustls::crypto::ring::default_provider();
++    provider.kx_groups = vec![rustls::crypto::ring::kx_group::SECP384R1];
++    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+             .with_safe_default_protocol_versions()
+             .map_err(|e| ProxyError::Config(format!("tls_intercept TLS config error: {}", e)))?
+             .with_no_client_auth()
+diff --git a/crates/nono-proxy/src/tls_intercept/ca.rs b/crates/nono-proxy/src/tls_intercept/ca.rs
+index 6c1e582..8e21c58 100644
+--- a/crates/nono-proxy/src/tls_intercept/ca.rs
++++ b/crates/nono-proxy/src/tls_intercept/ca.rs
+@@ -7,7 +7,8 @@
+ //!
+ //! ## Properties
+ //!
+-//! * Algorithm: ECDSA P-256 (matches the rustls/ring stack already in use)
++//! * Algorithm: ECDSA P-384 with SHA-384 (agent-sandboxes key policy: no
++//!   256-bit curves); a persisted P-256 CA still loads
+ //! * Validity: from one hour before generation to 24 hours after it. Tolerates
+ //!   clock skew and outlives any plausible `nono` invocation; short enough that
+ //!   a leaked cert file becomes useless quickly.
+@@ -25,7 +26,7 @@
+ use crate::error::{ProxyError, Result};
+ use rcgen::{
+     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
++    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
+ };
+ use rustls::pki_types::PrivatePkcs8KeyDer;
+ use rustls::pki_types::pem::PemObject;
+@@ -84,8 +85,17 @@ impl EphemeralCa {
+     /// `cert_der` for the trust bundle and TLS chain; `ca_cert` is only used
+     /// as rcgen's issuer type for `signed_by()`.
+     pub fn from_existing(key_der: &[u8], cert_pem: &str) -> Result<Self> {
+-        let pkcs8 = PrivatePkcs8KeyDer::from(key_der);
+-        let key_pair = KeyPair::from_der_and_sign_algo(&pkcs8.into(), &PKCS_ECDSA_P256_SHA256)
++        // P-384 (what this build makes), or a P-256 CA persisted by an older one
++        let key_pair = KeyPair::from_der_and_sign_algo(
++            &PrivatePkcs8KeyDer::from(key_der).into(),
++            &PKCS_ECDSA_P384_SHA384,
++        )
++        .or_else(|_| {
++            KeyPair::from_der_and_sign_algo(
++                &PrivatePkcs8KeyDer::from(key_der).into(),
++                &PKCS_ECDSA_P256_SHA256,
++            )
++        })
+             .map_err(|e| {
+                 ProxyError::Config(format!(
+                     "failed to load CA key from persisted material: {e}"
+@@ -143,7 +153,7 @@ impl EphemeralCa {
+         validity: Duration,
+         now: SystemTime,
+     ) -> Result<Self> {
+-        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| {
++        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(|e| {
+             ProxyError::Config(format!("failed to generate ephemeral CA key pair: {}", e))
+         })?;
+         let key_pkcs8_der = Zeroizing::new(key_pair.serialize_der());
+diff --git a/crates/nono-proxy/src/tls_intercept/cert_cache.rs b/crates/nono-proxy/src/tls_intercept/cert_cache.rs
+index 6896e84..351d760 100644
+--- a/crates/nono-proxy/src/tls_intercept/cert_cache.rs
++++ b/crates/nono-proxy/src/tls_intercept/cert_cache.rs
+@@ -1,7 +1,7 @@
+ //! Per-hostname leaf certificate minting and cache.
+ //!
+ //! The cache lives for the duration of one proxy session. Each entry is a
+-//! freshly minted ECDSA P-256 leaf certificate signed by the session's
++//! freshly minted ECDSA P-384 leaf certificate signed by the session's
+ //! [`EphemeralCa`] and matched against the SNI hostname presented by the
+ //! agent during the inner TLS handshake.
+ //!
+@@ -25,7 +25,7 @@ use crate::error::{ProxyError, Result};
+ use crate::tls_intercept::ca::{EphemeralCa, certificate_not_before, system_time_to_offset};
+ use rcgen::{
+     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair,
+-    PKCS_ECDSA_P256_SHA256, SanType,
++    PKCS_ECDSA_P384_SHA384, SanType,
+ };
+ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+ use rustls::server::{ClientHello, ResolvesServerCert};
+@@ -148,7 +148,7 @@ fn mint_leaf_at(
+ ) -> Result<Arc<CertifiedKey>> {
+     // Generate a new key pair for this leaf. Distinct from the CA key:
+     // we never expose the CA's signing key in any TLS handshake.
+-    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
++    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
+         .map_err(|e| ProxyError::Config(format!("failed to generate leaf key pair: {}", e)))?;
+     let leaf_key_der = leaf_key.serialize_der();
+ 

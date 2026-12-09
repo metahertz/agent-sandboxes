@@ -68,7 +68,9 @@ schema=$("$bin" profile schema)
 [[ $schema == *'"process_policy"'* ]] && echo "with process rules (network.process_policy)"
 if (( install )); then
   sudo install -m 755 "$bin" "$dest"
-  printf '%s %s\n' "$NONO_TAG" "$(cd "$ROOT" && git rev-parse --short HEAD 2>/dev/null || echo ?)" \
+  # the tag, this repo's commit and the patches: the UI reads it (e.g. 0002-p384: the key policy)
+  printf '%s %s %s\n' "$NONO_TAG" "$(cd "$ROOT" && git rev-parse --short HEAD 2>/dev/null || echo ?)" \
+    "$(for p in "${patches[@]}"; do [[ -e $p ]] && basename "$p" .patch; done | tr '\n' ' ')" \
     | sudo tee "$dest.built" >/dev/null
   hash -r
   echo "installed $dest ($(command -v nono) is first on PATH)"
