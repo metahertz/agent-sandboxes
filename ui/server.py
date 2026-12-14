@@ -652,6 +652,9 @@ async def api(req: Request, w):
         await refresh_cert()
         return await send_json(w, {"ok": True, "kept": ws["WS_DIR"]})
 
+    if action == ["promote"] and m == "POST":
+        return await promote_ws(ws, w)
+
     if action == ["container", "start"] and m == "POST":
         rc, out, err = await run(*compose(ws, "up", "-d"), timeout=600)
         return await send_json(w, {"ok": rc == 0, "log": err or out}, 200 if rc == 0 else 500)
@@ -1069,6 +1072,62 @@ async def provision_vm(name: str, d: str, agent: str = "claude") -> dict:
     if rc != 0:
         notes.append(f"The VM didn't start: {(err or out).strip()[-500:]}")
     return {"ok": True, "name": name, "dir": d, "port": port, "notes": notes}
+
+
+async def promote_ws(ws: dict[str, str], w):
+    """Promote a container (sandbox-kind) workspace to a microVM, so it gains
+    root + Docker without losing its work. One-way, and cheap because the two
+    kinds share everything but the compute: the folder stays put (the VM shares
+    the same WS_DIR in at /project), and the port and key are kept so the
+    agent's /mcp endpoint is unchanged across the swap.
+
+    Only what's on disk in WS_DIR carries over. State outside the folder - the
+    container's installed packages, running processes, shell env - does not; the
+    VM is a fresh base you re-establish on (with root and Docker available).
+    """
+    name = ws["WS_NAME"]
+    if is_microvm(ws):
+        return await send_json(w, {"error": f"'{name}' is already a microVM workspace"}, 409)
+    if missing := vm_problems():
+        return await send_json(w, {"error": "Can't promote to a microVM here yet: " + "; ".join(missing)}, 409)
+
+    notes: list[str] = []
+    # 1. Stop the container compute; keep the folder and the env file.
+    await run(*TMUX, "kill-session", "-t", f"cl-{name}")
+    rc, out, err = await run(*compose(ws, "down", "--remove-orphans"))
+    if rc != 0:
+        return await send_json(w, {"error": f"Couldn't stop the container: {(err or out).strip()[-500:]}"}, 500)
+    # `down` only removes the current mode's network; clear both to be safe.
+    await run("docker", "network", "rm", f"{container(name)}_ws", f"{container(name)}_default")
+
+    # 2. Flip the kind in <name>.env, preserving identity (name/dir/port/key/agent).
+    env_path = WS_ROOT / f"{name}.env"
+    text = env_path.read_text()
+    env_path.write_text((text if text.endswith("\n") else text + "\n") + "WS_KIND=microvm\n")
+    ws = read_env(env_path)
+
+    # 3. Augment the policy with the hosts a VM needs (apt, Docker registries),
+    #    keeping the user's existing allow rules, tokens and keys.
+    pol = load_policy(name)
+    pol["network"]["allow"] = list(dict.fromkeys(
+        list(pol["network"].get("allow", [])) + vm_apt_hosts() + VM_DEFAULT_ALLOW))
+    save_policy(name, validate_policy(pol))
+
+    # 4. Re-point the host front door at the new mode and boot the VM over the
+    #    same folder. proxyd re-reads the workspace files on sync_proxies and
+    #    forwards WS_PORT to the VM relay instead of the (now gone) container.
+    close_sandbox_listener(name)
+    if e := await open_sandbox_listener(ws):
+        notes.append(e)
+    notes += await sync_proxies(name)
+    await refresh_cert()
+    rc, out, err = await run(str(MICROVM), "start", name, timeout=300)
+    if rc != 0:
+        notes.append(f"The VM didn't start: {(err or out).strip()[-500:]}")
+        return await send_json(w, {"ok": False, "name": name, "kind": "microvm",
+                                   "port": ws["WS_PORT"], "notes": notes}, 500)
+    return await send_json(w, {"ok": True, "name": name, "kind": "microvm",
+                               "port": ws["WS_PORT"], "notes": notes})
 
 
 async def create_ws(req: Request, w):
