@@ -1129,6 +1129,11 @@ async def promote_ws(ws: dict[str, str], w):
         notes.append(f"The VM didn't start: {(err or out).strip()[-500:]}")
         return await send_json(w, {"ok": False, "name": name, "kind": "microvm",
                                    "port": ws["WS_PORT"], "notes": notes}, 500)
+    # `microvm start` (vm-prepare) has now written the VM's nono profile and CA.
+    # If this workspace ran a filtered-container proxy, that process is still
+    # live with the old container profile; reloading it makes the VM egress
+    # under the VM policy (a kept-but-stale proxy aborts the CONNECT otherwise).
+    notes += await sync_proxies(name, restart=True)
     return await send_json(w, {"ok": True, "name": name, "kind": "microvm",
                                "port": ws["WS_PORT"], "notes": notes})
 
