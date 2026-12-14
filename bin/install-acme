@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Install the lego ACME client for the web UI's ACME certificate option
+# (configured in ui/acme.env). A single pinned, checksum-verified Go binary.
+#
+# It is given cap_net_bind_service so the cert tool can answer the http-01
+# challenge on :80 during issuance/renewal without running as root (the UI drops
+# that capability after binding :443, so lego needs its own).
+#
+# Re-run to upgrade: bump VERSION, run again. Safe to run any time.
+set -euo pipefail
+
+ROOT="${AIO_ROOT:-$HOME/agent-sandboxes}"
+VERSION="v4.21.0"                 # github.com/go-acme/lego release (confirm/bump deliberately)
+DEST=/usr/local/bin/lego
+
+case "$(uname -m)" in
+  x86_64)        arch=amd64 ;;
+  aarch64|arm64) arch=arm64 ;;
+  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+
+tarball="lego_${VERSION}_linux_${arch}.tar.gz"
+base="https://github.com/go-acme/lego/releases/download/${VERSION}"
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+
+echo "Downloading lego ${VERSION} (${arch})…"
+curl -fsSL "$base/${tarball}" -o "$tmp/${tarball}"
+curl -fsSL "$base/lego_${VERSION}_checksums.txt" -o "$tmp/checksums.txt"
+
+# Verify the tarball against the release's published checksum.
+( cd "$tmp" && grep -E "  ${tarball}\$" checksums.txt | sha256sum -c - ) \
+  || { echo "checksum verification failed for ${tarball}" >&2; exit 1; }
+
+tar -xzf "$tmp/${tarball}" -C "$tmp" lego
+sudo install -m 755 "$tmp/lego" "$DEST"
+# http-01 on :80 as a non-root service.
+sudo setcap cap_net_bind_service=+ep "$DEST"
+
+echo "Installed ${DEST}: $("$DEST" --version 2>/dev/null | head -1)"
+echo "cap_net_bind_service set (http-01 on :80). Configure ui/acme.env, then the"
+echo "UI (bin/sandbox-ui-cert) issues on next start/refresh."

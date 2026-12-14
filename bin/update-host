@@ -128,6 +128,13 @@ if changed rcodesign.lock || [[ ! -x opt/rcodesign/rcodesign ]]; then
   bin/install-rcodesign || note "rcodesign didn't install; sign_ipa won't work until bin/install-rcodesign does"
 fi
 
+# lego, for the UI's ACME certificate option (ui/acme.env). Install it when ACME
+# is configured but lego isn't present yet; the UI then issues on its restart.
+if [[ -s ui/acme.env ]] && grep -q '^ACME_DIRECTORY=.\+' ui/acme.env && ! command -v lego >/dev/null 2>&1; then
+  say "Installing the ACME client (bin/install-acme)"
+  bin/install-acme || note "lego didn't install; the UI keeps self-signed certs until bin/install-acme works"
+fi
+
 # The tmux servers keep their old config until it's sourced again
 if changed ui/tmux.conf && tmux -L agent-sandboxes has-session 2>/dev/null; then
   say "Reloading the Claude sessions' tmux config"

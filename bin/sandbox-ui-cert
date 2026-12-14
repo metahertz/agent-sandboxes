@@ -68,26 +68,106 @@ for f in "$ROOT"/workspaces/*.env; do
   [[ -n "$n" ]] && sans+=",DNS:${n}.localhost"
 done
 
-if [[ -s "$D/server.crt" && -s "$D/server.key" \
-      && "$(cat "$D/server.sans" 2>/dev/null)" == "$sans" ]] && policy_ok "$D/server.key" \
-   && openssl x509 -in "$D/server.crt" -noout -checkend 2592000 >/dev/null \
-   && openssl verify -CAfile "$D/ca.crt" "$D/server.crt" >/dev/null 2>&1; then
-  echo unchanged
-  exit 0
+# The self-signed server cert is always maintained: it serves localhost /
+# <name>.localhost / IP, and is the fallback when ACME (below) is off or fails.
+changed=0
+if ! { [[ -s "$D/server.crt" && -s "$D/server.key" \
+          && "$(cat "$D/server.sans" 2>/dev/null)" == "$sans" ]] && policy_ok "$D/server.key" \
+       && openssl x509 -in "$D/server.crt" -noout -checkend 2592000 >/dev/null \
+       && openssl verify -CAfile "$D/ca.crt" "$D/server.crt" >/dev/null 2>&1; }; then
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:$CURVE -nodes $DIGEST \
+    -keyout "$tmp/server.key" -out "$tmp/server.csr" -subj "/CN=${host}" 2>/dev/null
+  printf 'subjectAltName=%s\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' \
+    "$sans" > "$tmp/ext"
+  openssl x509 -req -in "$tmp/server.csr" -CA "$D/ca.crt" -CAkey "$D/ca.key" \
+    -set_serial "0x$(openssl rand -hex 16)" -days 397 $DIGEST -extfile "$tmp/ext" \
+    -out "$tmp/server.crt" 2>/dev/null
+  # Swap in key+cert together so a reload never sees a mismatched pair.
+  mv "$tmp/server.key" "$D/server.key.new" && mv "$tmp/server.crt" "$D/server.crt.new"
+  mv "$D/server.key.new" "$D/server.key" && mv "$D/server.crt.new" "$D/server.crt"
+  printf '%s' "$sans" > "$D/server.sans"
+  changed=1
+fi
+chmod 644 "$D/ca.crt"
+
+# --- ACME (ui/acme.env): obtain the server cert for this host's PUBLIC DNS
+# name(s) from an ACME CA (e.g. stepCA) and serve it via SNI for those names;
+# the self-signed cert above stays as the fallback for everything else. On any
+# failure we keep the self-signed cert and retry next run (the UI refreshes
+# daily). server.py serves server-acme.{crt,key} for the names in
+# server-acme.names, and the self-signed server.{crt,key} otherwise.
+ACME_ENV="$ROOT/ui/acme.env"
+acme_get() { grep -oP "^$1=\K.*" "$ACME_ENV" 2>/dev/null | tail -1 || true; }
+
+acme_sync() {   # sets the outer `changed=1` when the ACME cert is (re)issued
+  local dir contact caroot httpport primary legopath crtfile keyfile d seen uniq
+  dir="$(acme_get ACME_DIRECTORY)"
+  contact="$(acme_get ACME_CONTACT)"
+  caroot="$(acme_get ACME_CA_ROOT)"; [[ -n "$caroot" && "$caroot" != /* ]] && caroot="$ROOT/$caroot"
+  httpport="$(acme_get ACME_HTTP_PORT)"; httpport="${httpport:-80}"
+
+  # Request only real public DNS names (not localhost / .localhost / IPs).
+  local adoms=(); seen=""
+  for d in "$fqdn" "${extra[@]}"; do
+    [[ "$d" == *.* && "$d" != *.localhost ]] || continue
+    [[ " $seen " == *" $d "* ]] && continue
+    adoms+=("$d"); seen+=" $d"
+  done
+  if (( ${#adoms[@]} == 0 )); then
+    echo "acme: no public DNS name for this host (set ui/extra-hostnames) — self-signed only" >&2; return 1
+  fi
+  if ! command -v lego >/dev/null 2>&1; then
+    echo "acme: lego not installed (run bin/install-acme) — self-signed only" >&2; return 1
+  fi
+  if [[ -n "$caroot" && ! -s "$caroot" ]]; then
+    echo "acme: ACME_CA_ROOT '$caroot' not found — self-signed only" >&2; return 1
+  fi
+
+  primary="${adoms[0]}"
+  legopath="$D/acme"
+  crtfile="$legopath/certificates/$primary.crt"
+  keyfile="$legopath/certificates/$primary.key"
+  [[ -n "$caroot" ]] && export LEGO_CA_CERTIFICATES="$caroot"
+
+  local args=(--server "$dir" --accept-tos --key-type ec384 --path "$legopath" --http --http.port ":$httpport")
+  [[ -n "$contact" ]] && args+=(--email "$contact")
+  for d in "${adoms[@]}"; do args+=(--domains "$d"); done
+
+  # (Re)issue only if there's no cert or it expires within 30 days.
+  if ! { [[ -s "$crtfile" ]] && openssl x509 -in "$crtfile" -noout -checkend 2592000 >/dev/null 2>&1; }; then
+    if [[ -d "$legopath/accounts" && -s "$crtfile" ]]; then
+      lego "${args[@]}" renew --days 30 >&2 || echo "acme: renew failed" >&2
+    else
+      lego "${args[@]}" run >&2 || echo "acme: issuance failed" >&2
+    fi
+  fi
+
+  if [[ -s "$crtfile" ]] && openssl x509 -in "$crtfile" -noout -checkend 2592000 >/dev/null 2>&1; then
+    if ! cmp -s "$crtfile" "$D/server-acme.crt" 2>/dev/null; then
+      install -m 600 "$keyfile" "$D/server-acme.key.new"
+      install -m 644 "$crtfile" "$D/server-acme.crt.new"
+      mv "$D/server-acme.key.new" "$D/server-acme.key"
+      mv "$D/server-acme.crt.new" "$D/server-acme.crt"
+      printf '%s\n' "${adoms[@]}" > "$D/server-acme.names"
+      changed=1
+    fi
+    return 0
+  fi
+  # Couldn't get a valid ACME cert: fall back to self-signed for these names too.
+  if [[ -e "$D/server-acme.crt" ]]; then
+    rm -f "$D/server-acme.crt" "$D/server-acme.key" "$D/server-acme.names"; changed=1
+  fi
+  echo "acme: no valid certificate for $primary — serving self-signed meanwhile" >&2
+  return 1
+}
+
+if [[ -s "$ACME_ENV" && -n "$(acme_get ACME_DIRECTORY)" ]]; then
+  acme_sync || true
+elif [[ -e "$D/server-acme.crt" ]]; then
+  # ACME switched off: stop serving the ACME cert.
+  rm -f "$D/server-acme.crt" "$D/server-acme.key" "$D/server-acme.names"; changed=1
 fi
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:$CURVE -nodes $DIGEST \
-  -keyout "$tmp/server.key" -out "$tmp/server.csr" -subj "/CN=${host}" 2>/dev/null
-printf 'subjectAltName=%s\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' \
-  "$sans" > "$tmp/ext"
-openssl x509 -req -in "$tmp/server.csr" -CA "$D/ca.crt" -CAkey "$D/ca.key" \
-  -set_serial "0x$(openssl rand -hex 16)" -days 397 $DIGEST -extfile "$tmp/ext" \
-  -out "$tmp/server.crt" 2>/dev/null
-# Swap in key+cert together so a reload never sees a mismatched pair.
-mv "$tmp/server.key" "$D/server.key.new" && mv "$tmp/server.crt" "$D/server.crt.new"
-mv "$D/server.key.new" "$D/server.key" && mv "$D/server.crt.new" "$D/server.crt"
-printf '%s' "$sans" > "$D/server.sans"
-chmod 644 "$D/ca.crt"
-echo issued
+(( changed )) && echo issued || echo unchanged
