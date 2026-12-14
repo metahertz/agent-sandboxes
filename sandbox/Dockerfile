@@ -137,6 +137,17 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
  && ln -sf /usr/share/novnc/vnc.html /usr/share/novnc/index.html
 
 COPY --from=node       /opt/node        /opt/node
+# Trim the Node runtime to just the interpreter. browser-mcp is launched with
+# `/opt/node/bin/node ...` directly (see supervisor) and code-server carries its
+# own node under /usr/lib/code-server, so nothing at runtime invokes npm / npx /
+# corepack - they exist only for the build-time `npm ci` in the browsermcp stage.
+# Dropping npm's bundle removes its vendored CLI toolchain (npm's own tar 6.2.1,
+# minimatch 9.0.5, glob 10.4.5 and node-gyp's/cacache's tar 7.4.3), which is the
+# sole source of the fixable-High CVEs in our own tree. Real hardening, not an
+# ignore: it both passes the grype gate and shrinks the attack surface.
+RUN rm -rf /opt/node/lib/node_modules/npm \
+           /opt/node/lib/node_modules/corepack \
+           /opt/node/bin/npm /opt/node/bin/npx /opt/node/bin/corepack
 COPY --from=browsermcp /opt/browser-mcp /opt/browser-mcp
 COPY --from=server     /opt/sandbox-venv   /opt/sandbox-venv
 COPY --from=server     /opt/sandbox-server /opt/sandbox-server
