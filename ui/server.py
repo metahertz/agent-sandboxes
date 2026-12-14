@@ -4929,7 +4929,9 @@ async def host_status() -> dict:
             "sudo": await user_manager(), "running": HOST_SHELL and await host_session_alive(), "git": git,
             "uiStale": source_version(UI_SOURCES) != UI_VERSION,
             "proxyStale": "version" in proxy and proxy["version"] != proxyd_source_version(),
-            "proxyError": proxy.get("error", ""), "nono": await asyncio.to_thread(netpolicy.nono_caps)}
+            "proxyError": proxy.get("error", ""), "nono": await asyncio.to_thread(netpolicy.nono_caps),
+            "caFingerprint": CA_FINGERPRINT,
+            "caMade": int((TLS_DIR / "ca.crt").stat().st_mtime) if CA_FINGERPRINT and (TLS_DIR / "ca.crt").is_file() else 0}
 
 
 # --------------------------------------------------------------- sandbox proxy

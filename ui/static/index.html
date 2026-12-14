@@ -946,6 +946,12 @@
         </div>
         <p class="hint host-hint">The buttons type a command into the shell below and run it. sudo asks for your password there.</p>
       </div>
+      <div class="card" id="ca-card" hidden>
+        <div class="card-head"><h2>HTTPS certificate</h2>
+          <a class="btn" href="/ca.crt" download="agent-sandboxes-ca.crt">Download CA certificate</a></div>
+        <p class="hint">This UI, its workspace tabs (VS Code, browser, terminal) and the local Grafana use a certificate from this host's own CA. Add it to your browser's or system's trusted roots to stop the warnings — Firefox/LibreWolf have their own store, so import it there too. Before trusting it, check its SHA-256 fingerprint: <code id="ca-fp"></code></p>
+        <p class="hint warn-text" id="ca-new" hidden></p>
+      </div>
       <div class="host-term-wrap">
         <div id="host-term" class="term"></div>
         <div class="overlay" id="host-overlay" hidden>
@@ -1101,12 +1107,6 @@
           <div class="card-head"><h2>Key policy</h2><span class="pill" id="keys-audit-state">…</span></div>
           <p class="hint">No 256-bit curve keys (P-256, Ed25519): TLS uses ECDSA P-384, SSH and the rest RSA-4096 with SHA-512 signatures. Every key this host makes, holds or pins is listed here. <em>Exceptions</em> are keys only made as P-256 or Ed25519 by their maker (passkeys, FIDO security keys, App Store Connect keys); <em>provider</em> keys are fixed by GitHub, Google or Apple.</p>
           <div id="keys-audit"></div>
-        </section>
-        <section class="card" id="ca-card" hidden>
-          <div class="card-head"><h2>HTTPS certificate</h2>
-            <a class="btn" href="/ca.crt" download="agent-sandboxes-ca.crt">Download CA certificate</a></div>
-          <p class="hint">This UI and the local Grafana use a certificate from this host's own CA. Add it to your browser's or system's trusted roots to stop the warnings. Before trusting it, check its SHA-256 fingerprint: <code id="ca-fp"></code></p>
-          <p class="hint warn-text" id="ca-new" hidden></p>
         </section>
 
         <section class="card">

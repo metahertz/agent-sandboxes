@@ -1083,6 +1083,13 @@ function renderHostInfo(info) {
   if (!pills.length) pills.push(pill("ok", "running the code on disk"));
   $("#host-pills").replaceChildren(...pills);
   $$("[data-host-cmd]").forEach((b) => (b.disabled = !info.enabled));
+  // HTTPS certificate card: download the host CA + verify its fingerprint
+  $("#ca-card").hidden = !info.caFingerprint;
+  $("#ca-fp").textContent = info.caFingerprint || "";
+  // a CA made in the last 30 days (e.g. remade for the key policy): devices need it again
+  const fresh = info.caMade && Date.now() / 1000 - info.caMade < 30 * 86400;
+  $("#ca-new").hidden = !fresh;
+  if (fresh) $("#ca-new").textContent = `This CA was made on ${new Date(info.caMade * 1000).toLocaleDateString()}: devices that trusted an earlier one need this one imported again (the old one can be removed).`;
 }
 
 async function loadHost() {
@@ -2995,12 +3002,6 @@ async function loadSettings() {
     loadSharing();
     renderMonStatus(st);
     fillMonForm(st);
-    $("#ca-card").hidden = !st.caFingerprint;
-    $("#ca-fp").textContent = st.caFingerprint || "";
-    // a CA made in the last 30 days (e.g. remade for the key policy): devices need it again
-    const fresh = st.caMade && Date.now() / 1000 - st.caMade < 30 * 86400;
-    $("#ca-new").hidden = !fresh;
-    if (fresh) $("#ca-new").textContent = `This CA was made on ${new Date(st.caMade * 1000).toLocaleDateString()}: devices that trusted an earlier one need this one imported again (the old one can be removed).`;
   } catch (e) {
     monMsg(e.message, true);
   }
