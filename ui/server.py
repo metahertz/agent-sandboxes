@@ -155,6 +155,7 @@ DIR_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 UI_HOSTNAMES = {"localhost", "127.0.0.1"}   # extended at startup with bind IPs / hostname
 BIND: list[str] = []
 TLS_CTX: ssl.SSLContext | None = None        # set at startup unless AIO_UI_TLS=0
+ACME_CTX: ssl.SSLContext | None = None        # ACME cert (ui/acme.env), served via SNI; None = self-signed only
 SCHEME, WS_SCHEME = "http", "ws"
 CA_FINGERPRINT = ""                          # SHA-256 of ui/tls/ca.crt, when TLS is on
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -5999,18 +6000,44 @@ async def apply_container_network(ws: dict[str, str], old: dict) -> list[str]:
     return notes
 
 
+def _attach_acme(ctx: ssl.SSLContext):
+    """If an ACME cert exists (ui/acme.env), (re)load it into ACME_CTX and make
+    `ctx` select it via SNI for the ACME names; otherwise serve only the
+    self-signed cert already loaded on `ctx`. Mutates the live context in place
+    so running servers pick it up on the next handshake."""
+    global ACME_CTX
+    acrt, akey = TLS_DIR / "server-acme.crt", TLS_DIR / "server-acme.key"
+    namesf = TLS_DIR / "server-acme.names"
+    if acrt.exists() and akey.exists():
+        if ACME_CTX is None:
+            ACME_CTX = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ACME_CTX.minimum_version = ssl.TLSVersion.TLSv1_2
+            ACME_CTX.set_ecdh_curve(keypolicy.TLS_GROUP)
+        ACME_CTX.load_cert_chain(acrt, akey)
+        names = {n.strip().lower() for n in namesf.read_text().split()} if namesf.exists() else set()
+        actx = ACME_CTX
+        def _sni(sock, server_name, _ctx):   # pick the ACME cert for its own names
+            if server_name and server_name.lower() in names:
+                sock.context = actx
+        ctx.sni_callback = _sni
+    else:
+        ACME_CTX = None
+        ctx.sni_callback = None
+
+
 async def refresh_cert():
-    """(Re)issue the server certificate if needed and load it; new TLS
-    handshakes pick it up immediately."""
+    """(Re)issue the server certificate(s) if needed and load them; new TLS
+    handshakes pick them up immediately."""
     if not TLS_CTX:
         return
-    rc, out, err = await run(str(CERT_TOOL), timeout=60)
+    rc, out, err = await run(str(CERT_TOOL), timeout=180)
     if rc != 0:
         print(f"certificate refresh failed: {err.strip()}", flush=True)
         return
     if out.strip() == "issued":
         TLS_CTX.load_cert_chain(TLS_DIR / "server.crt", TLS_DIR / "server.key")
-        print("server certificate (re)issued and loaded", flush=True)
+        _attach_acme(TLS_CTX)
+        print("server certificate(s) (re)issued and loaded", flush=True)
 
 
 async def renew_daily():
@@ -6033,7 +6060,8 @@ def make_tls_context() -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.set_ecdh_curve(keypolicy.TLS_GROUP)      # the key policy: P-384 key exchange, no X25519 / P-256
-    ctx.load_cert_chain(TLS_DIR / "server.crt", TLS_DIR / "server.key")
+    ctx.load_cert_chain(TLS_DIR / "server.crt", TLS_DIR / "server.key")   # self-signed: default + fallback
+    _attach_acme(ctx)                            # ui/acme.env: serve the ACME cert via SNI for its names
     return ctx
 
 
