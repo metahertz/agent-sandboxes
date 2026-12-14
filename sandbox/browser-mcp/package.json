@@ -5,5 +5,9 @@
   "description": "Pinned install of the OSS browser MCP server (served at /mcp).",
   "dependencies": {
     "@agent-infra/mcp-server-browser": "1.2.29"
+  },
+  "comment_overrides": "Force a patched @modelcontextprotocol/sdk (the server pulls ~1.15.1, which has GHSA-w48q-cv73-mx4w / GHSA-8r9q-7v3j-jr4g / GHSA-345p-7cg4-v4c7, all High, fixed by 1.26.0). Revisit when the upstream server bumps it.",
+  "overrides": {
+    "@modelcontextprotocol/sdk": "^1.26.0"
   }
 }

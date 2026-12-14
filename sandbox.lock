@@ -21,9 +21,9 @@ GRYPE_IMAGE=anchore/grype:v0.87.0
 # --- Phase 1: browser + browser MCP --------------------------------------
 # Node.js runtime for the browser MCP server. Official nodejs.org tarball,
 # SHA-256 from that release's SHASUMS256.txt.
-NODE_VERSION=22.12.0
-NODE_SHA256_amd64=22982235e1b71fa8850f82edd09cdae7e3f32df1764a9ec298c72d25ef2c164f
-NODE_URL_amd64=https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.xz
+NODE_VERSION=22.22.0
+NODE_SHA256_amd64=9aa8e9d2298ab68c600bd6fb86a6c13bce11a4eca1ba9b39d79fa021755d7c37
+NODE_URL_amd64=https://nodejs.org/dist/v22.22.0/node-v22.22.0-linux-x64.tar.xz
 #
 # Browser: Google Chrome for Testing. CANONICAL source is Google's published
 # build (storage.googleapis.com/chrome-for-testing-public/<ver>/linux64), whose

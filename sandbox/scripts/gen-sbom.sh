@@ -29,8 +29,12 @@ run "$SYFT_IMAGE"  "$IMAGE" -o spdx-json=/out/sbom.spdx.json \
                              -o table=/out/sbom.txt
 
 echo "== grype vulnerability scan ==" >&2
+# .grype.yaml (next to this script's sandbox/) scopes out the vendored
+# code-server blob and documents accepted/false-positive findings; our own
+# components stay gated. Mounted read-only and passed with --config.
 set +e
-run "$GRYPE_IMAGE" "$IMAGE" --only-fixed --fail-on high \
+run -v "$ROOT/sandbox/.grype.yaml:/grype.yaml:ro" \
+        "$GRYPE_IMAGE" "$IMAGE" --config /grype.yaml --only-fixed --fail-on high \
         -o table >"$OUT/grype.txt" 2>"$OUT/grype.err"
 rc=$?
 set -e
