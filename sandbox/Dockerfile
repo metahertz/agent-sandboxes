@@ -125,6 +125,12 @@ ARG CHROME_SHA256_amd64
 ARG CHROME_FOR_TESTING_VERSION
 ARG CODE_SERVER_VERSION
 
+# Link the published GHCR package to this repository. GHCR uses this label to
+# associate the image with the repo on first publish, so the package inherits
+# the repo's Actions access (GITHUB_TOKEN can create/write it) instead of
+# landing unlinked - the "exists but not writable by this repo" trap.
+LABEL org.opencontainers.image.source=https://github.com/metahertz/agent-sandboxes
+
 # Desktop + terminal stack for the UI's browser/VS Code/shell tabs. Signed
 # archive only, same trust path as the base packages. novnc's full client is
 # vnc.html; the project requests /vnc/index.html, so alias it.
