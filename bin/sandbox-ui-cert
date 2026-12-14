@@ -92,9 +92,10 @@ if ! { [[ -s "$D/server.crt" && -s "$D/server.key" \
 fi
 chmod 644 "$D/ca.crt"
 
-# --- ACME (ui/acme.env): obtain the server cert for this host's PUBLIC DNS
-# name(s) from an ACME CA (e.g. stepCA) and serve it via SNI for those names;
-# the self-signed cert above stays as the fallback for everything else. On any
+# --- ACME (ui/acme.env): obtain the server cert from any ACME CA (ACME_DIRECTORY)
+# for any name(s) (ACME_DOMAINS, else this host's public DNS names) and serve it
+# via SNI for those names; the self-signed cert above stays as the fallback for
+# everything else. On any
 # failure we keep the self-signed cert and retry next run (the UI refreshes
 # daily). server.py serves server-acme.{crt,key} for the names in
 # server-acme.names, and the self-signed server.{crt,key} otherwise.
@@ -102,21 +103,35 @@ ACME_ENV="$ROOT/ui/acme.env"
 acme_get() { grep -oP "^$1=\K.*" "$ACME_ENV" 2>/dev/null | tail -1 || true; }
 
 acme_sync() {   # sets the outer `changed=1` when the ACME cert is (re)issued
-  local dir contact caroot httpport primary legopath crtfile keyfile d seen uniq
+  local dir contact caroot httpport primary legopath crtfile keyfile d seen want
   dir="$(acme_get ACME_DIRECTORY)"
   contact="$(acme_get ACME_CONTACT)"
   caroot="$(acme_get ACME_CA_ROOT)"; [[ -n "$caroot" && "$caroot" != /* ]] && caroot="$ROOT/$caroot"
   httpport="$(acme_get ACME_HTTP_PORT)"; httpport="${httpport:-80}"
 
-  # Request only real public DNS names (not localhost / .localhost / IPs).
+  # Which names to request. ACME_DOMAINS (comma/space separated) names them
+  # explicitly, so you can point this at any domain(s) — not only this host's.
+  # Unset, it defaults to this host's public DNS names (hostname -f + extras).
   local adoms=(); seen=""
-  for d in "$fqdn" "${extra[@]}"; do
-    [[ "$d" == *.* && "$d" != *.localhost ]] || continue
-    [[ " $seen " == *" $d "* ]] && continue
-    adoms+=("$d"); seen+=" $d"
-  done
-  if (( ${#adoms[@]} == 0 )); then
-    echo "acme: no public DNS name for this host (set ui/extra-hostnames) — self-signed only" >&2; return 1
+  want="$(acme_get ACME_DOMAINS)"
+  if [[ -n "$want" ]]; then
+    for d in ${want//,/ }; do
+      d="${d//[[:space:]]/}"; [[ -z "$d" ]] && continue
+      [[ " $seen " == *" $d "* ]] && continue
+      adoms+=("$d"); seen+=" $d"
+    done
+    if (( ${#adoms[@]} == 0 )); then
+      echo "acme: ACME_DOMAINS set but no usable name parsed — self-signed only" >&2; return 1
+    fi
+  else
+    for d in "$fqdn" "${extra[@]}"; do
+      [[ "$d" == *.* && "$d" != *.localhost ]] || continue   # real public names only
+      [[ " $seen " == *" $d "* ]] && continue
+      adoms+=("$d"); seen+=" $d"
+    done
+    if (( ${#adoms[@]} == 0 )); then
+      echo "acme: no public DNS name for this host (set ACME_DOMAINS or ui/extra-hostnames) — self-signed only" >&2; return 1
+    fi
   fi
   if ! command -v lego >/dev/null 2>&1; then
     echo "acme: lego not installed (run bin/install-acme) — self-signed only" >&2; return 1
