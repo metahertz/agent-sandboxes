@@ -1,0 +1,57 @@
+#!/bin/bash
+# Build the self-built sandbox image from sandbox/Dockerfile with its pinned
+# sources (sandbox.lock), then emit an SBOM + vulnerability scan.
+#
+#   bin/build-sandbox [--tag NAME] [--target STAGE] [--no-sbom] [--load]
+#
+# Defaults: tag agent-sandboxes/sandbox:dev, target final, load into the local
+# docker daemon, then run sandbox/scripts/gen-sbom.sh. BuildKit provenance is
+# recorded via --provenance; a signed release build adds cosign separately.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+TAG="agent-sandboxes/sandbox:dev"
+TARGET="final"
+DO_SBOM=1
+LOAD="--load"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tag)      TAG="$2"; shift 2 ;;
+        --target)   TARGET="$2"; shift 2 ;;
+        --no-sbom)  DO_SBOM=0; shift ;;
+        --no-load)  LOAD=""; shift ;;
+        *) echo "unknown arg: $1" >&2; exit 2 ;;
+    esac
+done
+
+# Pull pinned values from sandbox.lock.
+# shellcheck disable=SC1091
+source <(grep -E '^(BASE_IMAGE|CHROME_PUPPETEER_IMAGE|CODE_SERVER_IMAGE|CODE_SERVER_VERSION|NODE_URL_amd64|NODE_SHA256_amd64|CHROME_SHA256_amd64|CHROME_FOR_TESTING_VERSION)=' sandbox.lock)
+: "${BASE_IMAGE:?BASE_IMAGE missing from sandbox.lock}"
+
+echo "== building $TAG (target=$TARGET) from $BASE_IMAGE ==" >&2
+docker buildx build \
+    --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
+    --build-arg "CHROME_PUPPETEER_IMAGE=${CHROME_PUPPETEER_IMAGE}" \
+    --build-arg "CODE_SERVER_IMAGE=${CODE_SERVER_IMAGE}" \
+    --build-arg "CODE_SERVER_VERSION=${CODE_SERVER_VERSION}" \
+    --build-arg "NODE_URL_amd64=${NODE_URL_amd64}" \
+    --build-arg "NODE_SHA256_amd64=${NODE_SHA256_amd64}" \
+    --build-arg "CHROME_SHA256_amd64=${CHROME_SHA256_amd64}" \
+    --build-arg "CHROME_FOR_TESTING_VERSION=${CHROME_FOR_TESTING_VERSION}" \
+    --target "$TARGET" \
+    --provenance=mode=max \
+    --tag "$TAG" \
+    $LOAD \
+    -f sandbox/Dockerfile \
+    sandbox
+
+if [[ "$DO_SBOM" == "1" ]]; then
+    OUT="$ROOT/sandbox/out/sbom"
+    bash sandbox/scripts/gen-sbom.sh "$TAG" "$OUT"
+fi
+
+echo "== done: $TAG ==" >&2

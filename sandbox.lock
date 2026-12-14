@@ -1,0 +1,67 @@
+# Pinned sources for the self-built sandbox image (sandbox/Dockerfile).
+# Every externally fetched component is pinned here by tag/version + SHA-256 so
+# the image has provable provenance (sandbox/scripts/gen-sbom.sh emits the SBOM).
+# Bump deliberately; update the matching SHA-256 from the upstream SHA256SUMS.
+#
+# This is a clean-room, buildable replacement for ghcr.io/agent-infra/sandbox,
+# scoped to what this project actually consumes: the /mcp browser + sandbox
+# tools, a VNC desktop, code-server, and the :8080 gateway (X-AIO-API-Key).
+
+# --- base OS -------------------------------------------------------------
+# ubuntu:22.04 (jammy), pinned by manifest digest. apt packages are installed
+# from the GPG-signed Ubuntu archive, so their provenance is the signed index;
+# versions float within jammy (the archive drops superseded versions).
+BASE_IMAGE=ubuntu@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+BASE_TAG=22.04
+
+# --- SBOM / provenance tooling (run as pinned containers) ----------------
+SYFT_IMAGE=anchore/syft:v1.18.1
+GRYPE_IMAGE=anchore/grype:v0.87.0
+
+# --- Phase 1: browser + browser MCP --------------------------------------
+# Node.js runtime for the browser MCP server. Official nodejs.org tarball,
+# SHA-256 from that release's SHASUMS256.txt.
+NODE_VERSION=22.22.0
+NODE_SHA256_amd64=9aa8e9d2298ab68c600bd6fb86a6c13bce11a4eca1ba9b39d79fa021755d7c37
+NODE_URL_amd64=https://nodejs.org/dist/v22.22.0/node-v22.22.0-linux-x64.tar.xz
+#
+# Browser: Google Chrome for Testing. CANONICAL source is Google's published
+# build (storage.googleapis.com/chrome-for-testing-public/<ver>/linux64), whose
+# SHA-256 is in known-good-versions-with-downloads.json; the build host must
+# allowlist that Google host. Because this workspace's allowlist blocks it, the
+# build sources the SAME CfT binary (byte-identical, verified by the SHA below)
+# from the pinned, reachable Puppeteer image. Set BROWSER_FROM=google in CI to
+# fetch directly from Google instead.
+CHROME_FOR_TESTING_VERSION=131.0.6778.204
+CHROME_SHA256_amd64=8b60627021064a6a1ecc3cf7f41d528747ea7f95713ca72b369833fa89638b0a
+CHROME_PUPPETEER_IMAGE=ghcr.io/puppeteer/puppeteer@sha256:6a74444753c00dd2420b241d13d653fff9762b31033d6f7f3eb94fc059fb55ca
+CHROME_GOOGLE_URL_amd64=https://storage.googleapis.com/chrome-for-testing-public/131.0.6778.204/linux64/chrome-linux64.zip
+#
+# Browser MCP server (OSS, served at /mcp). Exact deps pinned by integrity hash
+# in sandbox/browser-mcp/package-lock.json (installed with `npm ci`).
+MCP_SERVER_BROWSER_VERSION=1.2.29
+
+# --- Phase 2: sandbox_* MCP server (filled in Phase 2) -------------------
+# Python deps pinned by hash in sandbox/server/requirements.txt (pip --require-hashes)
+
+# --- Phase 3: desktop (VNC) + code-server + terminal ---------------------
+# The browser tab shows the SAME headful Chrome the agent drives: Chrome renders
+# to an Xvfb display, x11vnc exports it, websockify+noVNC bridge it to /vnc/ and
+# /websockify. The VS Code tab is code-server; the shell tab is ttyd at /terminal.
+#
+# Desktop stack from Ubuntu's GPG-signed archive (apt; resolves in the SBOM to
+# the jammy signed index, same trust path as the base packages). No third-party
+# apt repos. Exact candidate versions in this pinned base image:
+XVFB_APT_VERSION=2:21.1.4-2ubuntu1.7~22.04.16
+X11VNC_APT_VERSION=0.9.16-8
+OPENBOX_APT_VERSION=3.6.1-10
+NOVNC_APT_VERSION=1:1.0.0-5
+WEBSOCKIFY_APT_VERSION=0.10.0+dfsg1-2build1
+TTYD_APT_VERSION=1.6.3+20210924-1build1
+#
+# code-server (the UI's "VS Code" tab). CANONICAL source is the coder/code-server
+# GitHub release, but release-assets.githubusercontent.com is blocked by this
+# workspace's allowlist, so the build sources the identical build from the
+# official, reachable Docker Hub image, pinned by digest and version.
+CODE_SERVER_VERSION=4.150.0
+CODE_SERVER_IMAGE=codercom/code-server@sha256:7d9dc40e24bc3629179e3faf6902b3878b2947897e1c0ffa57e4f9b4fe201ceb

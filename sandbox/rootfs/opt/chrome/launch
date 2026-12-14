@@ -1,0 +1,25 @@
+#!/bin/sh
+# Wrapper used as the browser MCP server's --executable-path. Chrome's setuid
+# sandbox can't run in an unprivileged container, so disable it and the shared-
+# memory assumption here; the container itself is the isolation boundary.
+#
+# When the workspace mounts a proxy (browser.env sets HTTPS_PROXY/PROXY_SERVER),
+# route the browser through the local auth-injecting egress proxy so all egress
+# stays on nono's enforced path. Without one (local runs), browse directly. The
+# proxy CA is trusted via the CACertificates managed policy the workspace mounts.
+set -eu
+
+PROXY_ARGS=""
+if [ -n "${HTTPS_PROXY:-}${PROXY_SERVER:-}" ]; then
+    bypass="${NO_PROXY:-127.0.0.1,localhost}"
+    PROXY_ARGS="--proxy-server=http://127.0.0.1:${EGRESS_PROXY_PORT:-8118} --proxy-bypass-list=${bypass}"
+fi
+
+exec /opt/chrome/chrome-linux64/chrome \
+    --no-sandbox \
+    --disable-dev-shm-usage \
+    --disable-gpu \
+    --window-position=0,0 \
+    --window-size=1280,800 \
+    ${PROXY_ARGS} \
+    "$@"

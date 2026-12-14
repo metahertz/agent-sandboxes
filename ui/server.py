@@ -5791,6 +5791,7 @@ def vm_browser_compose_text(ws: dict[str, str], pol: dict) -> str:
 services:
   sandbox:
     image: {aio_image()}
+    pull_policy: never
     container_name: aio-browser
     security_opt:
       - seccomp:unconfined

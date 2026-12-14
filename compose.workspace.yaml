@@ -9,7 +9,12 @@
 
 services:
   sandbox:
-    image: ghcr.io/agent-infra/sandbox:1.11.0   # pinned; bump deliberately
+    # Clean-room, fully buildable + SBOM-attested replacement, built locally by
+    # bin/build-sandbox (sandbox/Dockerfile, pins in sandbox.lock). Same API as
+    # the upstream image, with the ?x=.js auth bypass structurally fixed.
+    # Rollback: image: ghcr.io/agent-infra/sandbox:1.11.0
+    image: agent-sandboxes/sandbox:dev
+    pull_policy: never                          # local image; never fetch from a registry
     container_name: aio-${WS_NAME:?}
     # Upstream requires this (Chromium's own sandbox needs syscalls the
     # default Docker seccomp profile blocks).

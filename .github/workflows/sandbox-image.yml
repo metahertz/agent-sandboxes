@@ -1,0 +1,111 @@
+# Build the clean-room AIO sandbox image and publish it to GHCR with an
+# SBOM + grype gate attached.
+#
+# The image is built the SAME way as the local `bin/build-sandbox`: it invokes
+# that script directly so every pinned --build-arg (from sandbox.lock) and the
+# `docker buildx build` invocation are identical, keeping the CI image
+# byte-equivalent to the local one. The SBOM + grype gate reuses
+# sandbox/scripts/gen-sbom.sh unchanged.
+#
+# Unlike the local workspace (where grype's DB host is blocked and the scan is
+# skipped), CI can reach toolbox-data.anchore.io, so grype actually runs and
+# `--fail-on high` gates the pipeline on fixable high/critical vulnerabilities.
+name: sandbox-image
+
+on:
+  push:
+    branches: [sandbox-fork]      # publish :dev on every sandbox-fork push
+    tags: ["v*"]                  # publish the release (semver) tag
+  pull_request:
+    branches: [sandbox-fork]      # build + SBOM + gate only, never push
+  workflow_dispatch: {}           # manual runs
+
+# GITHUB_TOKEN scopes: read the repo, write packages (GHCR).
+permissions:
+  contents: read
+  packages: write
+
+env:
+  # GHCR path = ghcr.io/<owner>/<repo>/<image>. Repo is metahertz/agent-sandboxes.
+  IMAGE: ghcr.io/metahertz/agent-sandboxes/sandbox
+
+jobs:
+  build-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # buildx (docker-container driver) so `bin/build-sandbox`'s
+      # `docker buildx build --provenance=mode=max --load` works.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Log in to GHCR only when we are going to push (i.e. not on pull_request).
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Compute the primary immutable tag (sha-<12 gitsha>) that the build loads
+      # locally, plus the moving/release tags we additionally push.
+      - name: Compute tags
+        id: tags
+        run: |
+          set -euo pipefail
+          sha_tag="sha-${GITHUB_SHA::12}"
+          primary="${IMAGE}:${sha_tag}"
+          echo "sha_tag=${sha_tag}" >> "$GITHUB_OUTPUT"
+          echo "primary=${primary}" >> "$GITHUB_OUTPUT"
+
+          # Extra tags to push alongside the immutable sha- tag.
+          extra=""
+          if [[ "${GITHUB_REF}" == "refs/heads/sandbox-fork" ]]; then
+            extra="${IMAGE}:dev"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            # Release: strip the leading "v" -> semver image tag (e.g. v1.2.3 -> 1.2.3).
+            extra="${IMAGE}:${GITHUB_REF_NAME#v}"
+          fi
+          echo "extra=${extra}" >> "$GITHUB_OUTPUT"
+          echo "primary=${primary} extra=${extra}"
+
+      # Build exactly like local: bin/build-sandbox reads sandbox.lock and passes
+      # every pinned --build-arg to `docker buildx build ... --load`. --no-sbom so
+      # the SBOM + grype gate runs as its own clearly-separated step below.
+      - name: Build sandbox image (pinned, loaded locally)
+        run: bin/build-sandbox --tag "${{ steps.tags.outputs.primary }}" --no-sbom
+
+      # SBOM (syft SPDX + CycloneDX) + grype gate, reusing the canonical script.
+      # gen-sbom.sh runs grype with `--fail-on high`; in CI the vuln DB is
+      # reachable, so a fixable high/critical makes this step (and the job) fail
+      # BEFORE anything is pushed.
+      - name: SBOM + grype gate
+        run: bash sandbox/scripts/gen-sbom.sh "${{ steps.tags.outputs.primary }}" sandbox/out/sbom
+
+      # Always upload the SBOM + grype report, even if the gate failed, so the
+      # offending packages can be inspected from the run.
+      - name: Upload SBOM + grype report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ steps.tags.outputs.sha_tag }}
+          path: sandbox/out/sbom/
+          if-no-files-found: warn
+
+      # Push only on branch/tag pushes (never pull_request) and only if the gate
+      # above passed (a failed earlier step skips this by default). Pushes the
+      # immutable sha- tag plus the moving/release tag computed above.
+      - name: Push to GHCR
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          primary="${{ steps.tags.outputs.primary }}"
+          extra="${{ steps.tags.outputs.extra }}"
+          docker push "$primary"
+          if [[ -n "$extra" ]]; then
+            docker tag "$primary" "$extra"
+            docker push "$extra"
+          fi
