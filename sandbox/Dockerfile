@@ -20,7 +20,7 @@
 
 ARG BASE_IMAGE=ubuntu@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
 ARG CHROME_PUPPETEER_IMAGE=ghcr.io/puppeteer/puppeteer@sha256:6a74444753c00dd2420b241d13d653fff9762b31033d6f7f3eb94fc059fb55ca
-ARG CODE_SERVER_IMAGE=codercom/code-server@sha256:f93810f7f6636b3af3b1a750faf612349cddb89fbb6d28d69123a214fc75ee9e
+ARG CODE_SERVER_IMAGE=codercom/code-server@sha256:7d9dc40e24bc3629179e3faf6902b3878b2947897e1c0ffa57e4f9b4fe201ceb
 
 # ---------------------------------------------------------------------------
 # base: pinned OS + packages from the GPG-signed Ubuntu archive

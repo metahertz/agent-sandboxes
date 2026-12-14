@@ -15,7 +15,7 @@ ignore:
   # CVEs (its bundled node 20.x, basic-ftp, cross-spawn, tar, minimatch, glob, …)
   # and syft's version mis-detections inside it — the placeholder "1.0.0"/"1.0.1"
   # versions reported for handlebars/grunt/pug/json/diff/ini/npm, and VS Code's
-  # "1.96.4" reported as code-server — which are false positives. Our own npm
+  # own version reported as code-server — which are false positives. Our own npm
   # tree under /opt/browser-mcp already resolves patched versions and stays gated.
   - package:
       location: "/usr/lib/code-server/**"

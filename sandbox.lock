@@ -63,5 +63,5 @@ TTYD_APT_VERSION=1.6.3+20210924-1build1
 # GitHub release, but release-assets.githubusercontent.com is blocked by this
 # workspace's allowlist, so the build sources the identical build from the
 # official, reachable Docker Hub image, pinned by digest and version.
-CODE_SERVER_VERSION=4.96.4
-CODE_SERVER_IMAGE=codercom/code-server@sha256:f93810f7f6636b3af3b1a750faf612349cddb89fbb6d28d69123a214fc75ee9e
+CODE_SERVER_VERSION=4.150.0
+CODE_SERVER_IMAGE=codercom/code-server@sha256:7d9dc40e24bc3629179e3faf6902b3878b2947897e1c0ffa57e4f9b4fe201ceb
