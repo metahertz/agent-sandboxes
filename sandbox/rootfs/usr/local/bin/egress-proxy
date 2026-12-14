@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Auth-injecting forward proxy for the headful browser's egress.
+
+Chromium cannot present credentials to an upstream proxy non-interactively, so
+the browser is pointed at this local proxy (--proxy-server) which adds the
+Proxy-Authorization header for the workspace's nono proxy and forwards all
+traffic upstream. This keeps every byte of browser egress on nono's enforced,
+authenticated path - the browser has no other route out of the VM.
+
+Clean-room, Python-stdlib only (asyncio); the readable replacement for AIO's
+bundled GOST binary. Loopback-only. Upstream and credentials come from the
+browser.env the workspace mounts (PROXY_SERVER / HTTPS_PROXY).
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+from urllib.parse import urlsplit
+
+HOST = os.environ.get("EGRESS_PROXY_HOST", "127.0.0.1")
+PORT = int(os.environ.get("EGRESS_PROXY_PORT", "8118"))
+
+
+def parse_upstream():
+    """(host, port, basic_cred_b64) for the upstream proxy, or None."""
+    raw = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
+    if not raw:
+        ps = os.environ.get("PROXY_SERVER", "")           # user:pass@host:port
+        raw = ("http://" + ps) if ps else ""
+    if not raw:
+        return None
+    u = urlsplit(raw if "://" in raw else "http://" + raw)
+    if not u.hostname:
+        return None
+    cred = ""
+    if u.username:
+        cred = base64.b64encode(
+            f"{u.username}:{u.password or ''}".encode()).decode()
+    return u.hostname, (u.port or 3128), cred
+
+
+UP = parse_upstream()
+
+
+async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    try:
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            writer.write(chunk)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def _handle(creader: asyncio.StreamReader, cwriter: asyncio.StreamWriter):
+    uwriter = None
+    try:
+        # Read the request head (request line + headers) up to the blank line.
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = await creader.read(1)
+            if not chunk:
+                cwriter.close()
+                return
+            head += chunk
+            if len(head) > 65536:
+                cwriter.close()
+                return
+        line, _, _rest = head.partition(b"\r\n")
+        host, port, cred = UP
+        ureader, uwriter = await asyncio.open_connection(host, port)
+        # Inject Proxy-Authorization right after the request line.
+        if cred:
+            auth = f"Proxy-Authorization: Basic {cred}\r\n".encode()
+            head = line + b"\r\n" + auth + head[len(line) + 2:]
+        uwriter.write(head)
+        await uwriter.drain()
+        # Splice both directions: upstream's CONNECT 200 (or HTTP response)
+        # flows back to the client, client body/TLS flows upstream.
+        await asyncio.gather(_pipe(creader, uwriter), _pipe(ureader, cwriter))
+    except Exception:
+        for w in (cwriter, uwriter):
+            try:
+                if w is not None:
+                    w.close()
+            except Exception:
+                pass
+
+
+async def main():
+    if not UP:
+        print("egress-proxy: no upstream proxy configured; idling", flush=True)
+        while True:
+            await asyncio.sleep(3600)
+    server = await asyncio.start_server(_handle, HOST, PORT)
+    print(f"egress-proxy: {HOST}:{PORT} -> {UP[0]}:{UP[1]} "
+          f"(auth={'yes' if UP[2] else 'no'})", flush=True)
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

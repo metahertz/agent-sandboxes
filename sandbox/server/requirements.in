@@ -1,0 +1,8 @@
+# Top-level deps for the sandbox MCP server. Compiled to requirements.txt with
+# hashes (pip-compile --generate-hashes); installed with pip install --require-hashes.
+mcp
+starlette
+uvicorn
+markitdown
+jupyter-client
+ipykernel

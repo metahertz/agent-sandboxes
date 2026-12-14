@@ -18,3 +18,7 @@ ui/share.env
 ui/features.env
 ui/shares.json
 ui/shares.log
+
+# Clean-room sandbox build artifacts (SBOMs, scan output)
+sandbox/out/
+/sbom/
