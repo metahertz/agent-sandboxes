@@ -563,6 +563,9 @@ function renderDetail() {
     $('[data-act="gateway/start"]').disabled = gw === "running";
     $('[data-act="gateway/stop"]').disabled = gw === "stopped";
   }
+  const canPromote = w.canPromote && !w.archived && !w.hermesOff;
+  $("#promote-btn").hidden = !canPromote;
+  if (!canPromote) $("#promote-confirm").hidden = true;
   if (renderArchived(w, vm)) { renderSetup(null); return; }
   const guests = w.guests || [];
   $("#d-guests").hidden = !guests.length;
@@ -729,7 +732,7 @@ $("#remove-btn").addEventListener("click", () => {
     ? `VM and its disk (${agentName(w)}'s login there, Docker images, anything outside /project)` : "container and its key";
   $("#remove-confirm").hidden = false;
 });
-const hideConfirm = () => { $("#remove-confirm").hidden = true; $("#archive-confirm").hidden = true; };
+const hideConfirm = () => { $("#remove-confirm").hidden = true; $("#archive-confirm").hidden = true; $("#promote-confirm").hidden = true; };
 $("#an-remove").addEventListener("click", () => $("#remove-btn").click());
 $("#ho-remove").addEventListener("click", () => $("#remove-btn").click());
 $("#ho-settings").addEventListener("click", () => showPage("settings"));
@@ -743,6 +746,33 @@ $("#archive-btn").addEventListener("click", () => {
   $("#archive-confirm").hidden = false;
 });
 $("#ar-no").addEventListener("click", hideConfirm);
+
+$("#promote-btn").addEventListener("click", () => {
+  const w = current();
+  $("#pr-name").textContent = w.name;
+  $("#pr-dir").textContent = w.dir;
+  $("#archive-confirm").hidden = true;
+  $("#remove-confirm").hidden = true;
+  $("#promote-confirm").hidden = false;
+});
+$("#pr-no").addEventListener("click", hideConfirm);
+$("#pr-yes").addEventListener("click", async () => {
+  const w = current();
+  $("#pr-yes").disabled = true;
+  msg(`Promoting ${w.name} to a microVM (stopping the container, then first VM boot: this can take minutes)…`);
+  try {
+    const r = await api("POST", wsPath(w.name, "/promote"));
+    hideConfirm();
+    const notes = r.notes || [];
+    msg(notes.length ? notes.join(" ") : `Promoted ${w.name} to a microVM — it's running now, with root and Docker. Start ${agentName(w)} when you're ready.`, notes.length > 0);
+    disconnectTerm();
+  } catch (e) {
+    const notes = e.data?.notes || [];
+    msg(notes.length ? notes.join(" ") : e.message, true);
+  }
+  $("#pr-yes").disabled = false;
+  await refresh();
+});
 async function setArchived(on) {
   const w = current();
   const btn = on ? $("#ar-yes") : $("#unarchive-btn");

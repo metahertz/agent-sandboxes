@@ -882,6 +882,7 @@ async def status_all() -> list[dict]:
         n, state, detail = (line.split("\t") + ["", ""])[:3]
         states[n] = (state, detail)
     guests = shares.connected_by_workspace()
+    vm_ok = not vm_problems()  # host can run microVMs: gates the promote affordance (computed once)
     waiting: dict[str, int] = {}
     if any(load_policy(ws.get("WS_NAME", ""))["network"].get("ask") for ws in all_ws()):
         for x in (await proxyd({"op": "approvals"}, timeout=3)).get("approvals", []):
@@ -897,6 +898,7 @@ async def status_all() -> list[dict]:
         pol = load_policy(n)
         out.append({"name": n, "dir": ws.get("WS_DIR"), "port": ws.get("WS_PORT"),
                     "kind": "microvm" if vm else "sandbox", "agent": ws_agent(ws),
+                    "canPromote": (not vm) and vm_ok,
                     "archived": int(ws.get("WS_ARCHIVED") or 0) or None, "hermesOff": hermes_off(ws),
                     "browser": not vm or pol["vm_browser"],
                     "container": state, "containerDetail": detail,

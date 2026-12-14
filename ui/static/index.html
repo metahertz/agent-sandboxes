@@ -135,8 +135,16 @@
           <button class="btn" data-act="gateway/stop">Stop</button>
         </div>
         <div class="group end">
+          <button class="btn ghost" id="promote-btn" title="Convert this container workspace into a microVM (gains root + Docker), keeping its files" hidden>Promote to VM…</button>
           <button class="btn ghost" id="archive-btn" title="Stop everything it runs and keep its files">Archive…</button>
           <button class="btn danger ghost" id="remove-btn">Remove…</button>
+        </div>
+      </div>
+      <div class="confirm" id="promote-confirm" hidden>
+        <p>Promote <strong id="pr-name"></strong> to a microVM? It gains root and Docker, and keeps its files, name, port and key, so <span class="agent-name">Claude</span>'s endpoint is unchanged. <strong>This is one-way.</strong> Only what's on disk in <code id="pr-dir"></code> carries over — the container's installed packages, running processes and shell state are lost, and it can't be converted back to a container.</p>
+        <div class="row">
+          <button class="btn primary" id="pr-yes">Promote to VM</button>
+          <button class="btn ghost" id="pr-no">Cancel</button>
         </div>
       </div>
       <div class="confirm soft" id="archive-confirm" hidden>
