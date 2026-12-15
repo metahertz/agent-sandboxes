@@ -14,11 +14,17 @@ name: sandbox-image
 
 on:
   push:
-    branches: [sandbox-fork]      # publish :dev on every sandbox-fork push
+    branches: [main]              # publish :dev on every main push that touches the image
     tags: ["v*"]                  # publish the release (semver) tag
+    paths: &image_paths
+      - 'sandbox/**'
+      - 'sandbox.lock'
+      - 'bin/build-sandbox'
+      - '.github/workflows/sandbox-image.yml'
   pull_request:
-    branches: [sandbox-fork]      # build + SBOM + gate only, never push
-  workflow_dispatch: {}           # manual runs
+    branches: [main]              # build + SBOM + gate only, never push
+    paths: *image_paths
+  workflow_dispatch: {}           # manual runs (always builds, ignores paths)
 
 # GITHUB_TOKEN scopes: read the repo, write packages (GHCR).
 permissions:
@@ -63,7 +69,7 @@ jobs:
 
           # Extra tags to push alongside the immutable sha- tag.
           extra=""
-          if [[ "${GITHUB_REF}" == "refs/heads/sandbox-fork" ]]; then
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
             extra="${IMAGE}:dev"
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             # Release: strip the leading "v" -> semver image tag (e.g. v1.2.3 -> 1.2.3).
