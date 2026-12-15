@@ -530,6 +530,13 @@ async def handle_ui(req: Request, reader, w):
         await terminal(req, req.path.removeprefix("/ws/term/"), reader, w)
         return
 
+    if req.path.startswith("/ws/shell/"):
+        if req.headers.get("upgrade", "").lower() != "websocket" or not same_origin(req):
+            await respond(w, 403, "Forbidden\n")
+            return
+        await workspace_shell(req, req.path.removeprefix("/ws/shell/"), reader, w)
+        return
+
     if req.path.startswith("/api/"):
         if not same_origin(req):
             await respond(w, 403, "Cross-origin request refused\n")
@@ -629,6 +636,7 @@ async def api(req: Request, w):
 
     if action == [] and m == "DELETE":
         await run(*TMUX, "kill-session", "-t", f"cl-{name}")
+        await run(*TMUX, "kill-session", "-t", f"sh-{name}")
         rc, out, err = await run(*compose(ws, "down", "--remove-orphans"))
         if rc != 0:
             return await send_json(w, {"error": err or out}, 500)
@@ -661,6 +669,7 @@ async def api(req: Request, w):
         return await send_json(w, {"ok": rc == 0, "log": err or out}, 200 if rc == 0 else 500)
     if action == ["container", "stop"] and m == "POST":
         await run(*TMUX, "kill-session", "-t", f"cl-{name}")
+        await run(*TMUX, "kill-session", "-t", f"sh-{name}")
         rc, out, err = await run(*compose(ws, "stop"))
         return await send_json(w, {"ok": rc == 0, "log": err or out}, 200 if rc == 0 else 500)
 
@@ -713,6 +722,7 @@ async def suspend_ws(ws: dict[str, str]) -> tuple[str | None, int]:
     revoked. The caller syncs the proxies once it's marked dormant."""
     name = ws["WS_NAME"]
     await run(*TMUX, "kill-session", "-t", f"cl-{name}")
+    await run(*TMUX, "kill-session", "-t", f"sh-{name}")
     await gateway_stop(ws)
     if is_microvm(ws):
         rc, out, err = await run(str(MICROVM), "stop", name, timeout=90)
@@ -789,6 +799,7 @@ async def vm_api(ws: dict[str, str], action: list[str], m: str, w):
     name = ws["WS_NAME"]
     if action == [] and m == "DELETE":
         await run(*TMUX, "kill-session", "-t", f"cl-{name}")
+        await run(*TMUX, "kill-session", "-t", f"sh-{name}")
         rc, out, err = await run(str(MICROVM), "stop", name, timeout=90)
         if rc != 0:
             return await send_json(w, {"error": err or out}, 500)
@@ -812,6 +823,7 @@ async def vm_api(ws: dict[str, str], action: list[str], m: str, w):
         return await send_json(w, {"ok": rc == 0, "log": err or out}, 200 if rc == 0 else 500)
     if action == ["container", "stop"] and m == "POST":
         await run(*TMUX, "kill-session", "-t", f"cl-{name}")
+        await run(*TMUX, "kill-session", "-t", f"sh-{name}")
         rc, out, err = await run(str(MICROVM), "stop", name, timeout=90)
         return await send_json(w, {"ok": rc == 0, "log": err or out}, 200 if rc == 0 else 500)
     if action == ["logs"] and m == "GET":
@@ -1097,6 +1109,7 @@ async def promote_ws(ws: dict[str, str], w):
     notes: list[str] = []
     # 1. Stop the container compute; keep the folder and the env file.
     await run(*TMUX, "kill-session", "-t", f"cl-{name}")
+    await run(*TMUX, "kill-session", "-t", f"sh-{name}")   # the host shell was the container's; the VM gets its own
     rc, out, err = await run(*compose(ws, "down", "--remove-orphans"))
     if rc != 0:
         return await send_json(w, {"error": f"Couldn't stop the container: {(err or out).strip()[-500:]}"}, 500)
@@ -4702,6 +4715,37 @@ async def terminal(req: Request, name: str, reader, w):
         return
 
     await attach_pty(req, reader, w, [*TMUX, "attach-session", "-t", session])
+
+
+async def workspace_shell(req: Request, name: str, reader, w):
+    """The Terminal tab: a login shell in the same sandbox as the agent, kept in
+    its own tmux session (sh-<name>) so it survives reconnects. For a container
+    workspace that's a nono-confined shell on the host at WS_DIR; for a microVM
+    it's a shell inside the VM (claude-in --shell handles both)."""
+    ws = load_ws(name)
+    if not ws:
+        return await respond(w, 404, "No such workspace\n")
+    ws_accept(req, w)
+    await w.drain()
+    cols, rows = term_size(req)
+    session = f"sh-{name}"
+    if (await run(*TMUX, "has-session", "-t", session))[0] != 0:
+        # A microVM's shell needs the VM up (claude-in sshes into it); a
+        # container's runs on the host regardless, so only gate the VM case.
+        if is_microvm(ws) and (await vm_states()).get(name) != "active":
+            w.write(ws_frame(0x2, b"\r\n\x1b[33mThe VM isn't running \xe2\x80\x94 start it first (its shell lives inside it).\x1b[0m\r\n"))
+            w.write(ws_frame(0x8, struct.pack("!H", 1000)))
+            await w.drain()
+            return
+        rc, out, err = await run(*TMUX, "new-session", "-d", "-s", session, "-x", str(cols), "-y", str(rows),
+                                 "-c", ws["WS_DIR"], str(CLAUDE_IN), "--shell", name)
+        if rc != 0:
+            msg = (err or out).strip() or "tmux failed"
+            w.write(ws_frame(0x2, f"\r\n\x1b[31mCouldn't open a shell: {msg}\x1b[0m\r\n".encode()))
+            w.write(ws_frame(0x8, struct.pack("!H", 1000)))
+            await w.drain()
+            return
+    await attach_pty(req, reader, w, [*TMUX, "attach-session", "-t", f"={session}"])
 
 
 def ws_accept(req: Request, w):

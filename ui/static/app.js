@@ -550,6 +550,7 @@ function termTheme() {
 function applyTermThemes() {
   const theme = termTheme();
   try { if (term.xterm) term.xterm.options.theme = theme; } catch { /* holders not initialised yet */ }
+  try { if (sterm.xterm) sterm.xterm.options.theme = theme; } catch { /* holders not initialised yet */ }
   try { if (host.xterm) host.xterm.options.theme = theme; } catch { /* holders not initialised yet */ }
 }
 
@@ -576,7 +577,7 @@ function renderDetail() {
   const w = page ? null : current();
   $("#empty").hidden = !!w || page;
   $("#detail").hidden = !w;
-  if (!w) { disconnectTerm(); return; }
+  if (!w) { disconnectTerm(); disconnectSterm(); return; }
 
   $("#d-name").textContent = w.name;
   renderPin(w);
@@ -641,8 +642,10 @@ function renderDetail() {
   if (state.tab === "claude" && w.claude !== "stopped") ensureTerm(w);
   if (w.claude === "stopped" && term.for === w.name) disconnectTerm();
 
-  // Browser tab
-  // Sandbox-backed tabs (browser, VS Code, container terminal)
+  // Terminal tab (our own shell in the same sandbox as the agent)
+  if (state.tab === "shell") ensureSterm(w);
+
+  // Sandbox-backed tabs (browser, VS Code) in an iframe
   for (const tab of Object.keys(FRAMES)) {
     $(`[data-panel="${tab}"] .overlay`).hidden = up && views;
     if ((!up || !views) && state.frameFor[tab]) clearFrame(tab);
@@ -669,6 +672,7 @@ function renderArchived(w, vm) {
   }
   $("#archive-confirm").hidden = true;
   disconnectTerm();
+  disconnectSterm();
   Object.keys(FRAMES).forEach(clearFrame);
   return true;
 }
@@ -697,6 +701,7 @@ function select(name) {
     hideConfirm();
     msg("");
     disconnectTerm();
+    disconnectSterm();
     Object.keys(FRAMES).forEach(clearFrame);
   }
   renderList();
@@ -715,6 +720,7 @@ function showPage(view) {
   state.view = view;
   history.replaceState(null, "", Object.keys(VIEW_OF_HASH).find((h) => VIEW_OF_HASH[h] === view));
   disconnectTerm();
+  disconnectSterm();
   Object.keys(FRAMES).forEach(clearFrame);
   renderList();
   renderDetail();
@@ -730,7 +736,7 @@ function msg(text, isErr = false) {
   el.classList.toggle("err", isErr);
 }
 
-const VM_HIDDEN_TABS = ["browser", "vscode", "shell", "files"];
+const VM_HIDDEN_TABS = ["browser", "vscode", "files"];
 
 const ACT_LABEL = {
   "container/start": "Starting container…", "container/stop": "Stopping container…",
@@ -815,6 +821,7 @@ $("#pr-yes").addEventListener("click", async () => {
     const notes = r.notes || [];
     msg(notes.length ? notes.join(" ") : `Promoted ${w.name} to a microVM — it's running now, with root and Docker. Start ${agentName(w)} when you're ready.`, notes.length > 0);
     disconnectTerm();
+    disconnectSterm();
   } catch (e) {
     const notes = e.data?.notes || [];
     msg(notes.length ? notes.join(" ") : e.message, true);
@@ -851,6 +858,7 @@ $("#rm-yes").addEventListener("click", async () => {
     hideConfirm();
     msg("");
     disconnectTerm();
+    disconnectSterm();
     state.selected = null;
     history.replaceState(null, "", location.pathname);
   } catch (e) {
@@ -919,6 +927,7 @@ function selectTab(tab) {
   const w = current();
   if (!w) return;
   if (tab === "claude") { if (w.claude !== "stopped") ensureTerm(w); requestAnimationFrame(fitTerm); }
+  if (tab === "shell") { if (!w.archived && !w.hermesOff) ensureSterm(w); requestAnimationFrame(fitSterm); }
   if (FRAMES[tab] && w.container === "running" && state.frameFor[tab] !== w.name) loadFrame(tab, w);
   if (tab === "files") loadFiles();
   if (tab === "logs") loadLogs();
@@ -955,19 +964,27 @@ function initXterm() {
 // scrollback, 5 lines each; holding a scroll key repeats it.
 const TERM_KEYS = { tab: "\t", "shift-tab": "\x1b[Z", esc: "\x1b", up: "\x1b[A", down: "\x1b[B", "ctrl-c": "\x03",
                     "scroll-up": "\x1b[<64;2;2M".repeat(2), "scroll-down": "\x1b[<65;2;2M".repeat(2) };
-let keyRepeat = null;
-const stopKeyRepeat = () => { clearTimeout(keyRepeat); clearInterval(keyRepeat); keyRepeat = null; };
-$("#term-keys").addEventListener("pointerdown", (ev) => {
-  const b = ev.target.closest("[data-key]");
-  if (!b) return;
-  ev.preventDefault();               // keep the focus (and the phone's keyboard) on the terminal
-  const d = TERM_KEYS[b.dataset.key];
-  send({ t: "i", d });
-  stopKeyRepeat();
-  if (b.dataset.key.startsWith("scroll-")) keyRepeat = setTimeout(() => (keyRepeat = setInterval(() => send({ t: "i", d }), 120)), 400);
-});
-for (const ev of ["pointerup", "pointercancel", "pointerleave"]) $("#term-keys").addEventListener(ev, stopKeyRepeat);
-$("#term-keys").addEventListener("click", (ev) => ev.preventDefault());
+// Wire a touch key bar (#...-keys) to a terminal's send function. Both the
+// Claude terminal and the Terminal tab have one; each keeps its own repeat timer.
+function bindTermKeys(sel, sendFn) {
+  const bar = $(sel);
+  if (!bar) return;
+  let rep = null;
+  const stop = () => { clearTimeout(rep); clearInterval(rep); rep = null; };
+  bar.addEventListener("pointerdown", (ev) => {
+    const b = ev.target.closest("[data-key]");
+    if (!b) return;
+    ev.preventDefault();             // keep the focus (and the phone's keyboard) on the terminal
+    const d = TERM_KEYS[b.dataset.key];
+    sendFn({ t: "i", d });
+    stop();
+    if (b.dataset.key.startsWith("scroll-")) rep = setTimeout(() => (rep = setInterval(() => sendFn({ t: "i", d }), 120)), 400);
+  });
+  for (const ev of ["pointerup", "pointercancel", "pointerleave"]) bar.addEventListener(ev, stop);
+  bar.addEventListener("click", (ev) => ev.preventDefault());
+}
+bindTermKeys("#term-keys", send);
+bindTermKeys("#sterm-keys", sSend);
 // iOS overlays the keyboard on the page instead of shrinking it: lift the key bar by its height
 if (window.visualViewport) {
   const vv = window.visualViewport;
@@ -1031,6 +1048,88 @@ function disconnectTerm() {
   term.for = null;
   if (s) s.close();
 }
+
+// ------------------------------------------------------------------ Terminal tab
+// A login shell in the same sandbox as the agent (under nono on the host for a
+// container workspace, or inside the VM for a microVM), in its own tmux session
+// (sh-<name>) so it survives tab switches and reconnects. Our own themed xterm,
+// not the container's web terminal in an iframe.
+
+const sterm = { xterm: null, fit: null, sock: null, for: null, retry: 0, timer: null, slow: null };
+
+function initSterm() {
+  if (sterm.xterm) return;
+  const css = getComputedStyle(document.documentElement);
+  sterm.xterm = new Terminal({
+    cursorBlink: true,
+    fontFamily: css.getPropertyValue("--mono"),
+    fontSize: 13,
+    scrollback: 5000,
+    macOptionClickForcesSelection: true,
+    theme: termTheme(),
+  });
+  sterm.fit = new FitAddon.FitAddon();
+  sterm.xterm.loadAddon(sterm.fit);
+  sterm.xterm.open($("#sterm"));
+  sterm.xterm.onData((d) => sSend({ t: "i", d }));
+  new ResizeObserver(() => fitSterm()).observe($("#sterm"));
+}
+
+function sSend(obj) {
+  if (sterm.sock?.readyState === WebSocket.OPEN) sterm.sock.send(JSON.stringify(obj));
+}
+
+function fitSterm() {
+  if (!sterm.xterm || $('[data-panel="shell"]').hidden) return;
+  try { sterm.fit.fit(); } catch { return; }
+  sSend({ t: "r", c: sterm.xterm.cols, r: sterm.xterm.rows });
+}
+
+function ensureSterm(w) {
+  initSterm();
+  if (sterm.for === w.name && sterm.sock && sterm.sock.readyState <= WebSocket.OPEN) return;
+  disconnectSterm();
+  sterm.for = w.name;
+  sterm.xterm.reset();
+  fitSterm();
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const q = `cols=${sterm.xterm.cols}&rows=${sterm.xterm.rows}`;
+  const sock = new WebSocket(`${proto}://${location.host}/ws/shell/${encodeURIComponent(w.name)}?${q}`);
+  sock.binaryType = "arraybuffer";
+  clearTimeout(sterm.slow);
+  sterm.slow = setTimeout(() => { if (sterm.sock === sock && sock.readyState === WebSocket.CONNECTING) stermConn("Connecting to the shell…"); }, 700);
+  sock.onopen = () => { sterm.retry = 0; stermConn(""); fitSterm(); sterm.xterm.focus(); };
+  sock.onmessage = (ev) => sterm.xterm.write(typeof ev.data === "string" ? ev.data : new Uint8Array(ev.data));
+  sock.onclose = () => {
+    if (sterm.sock !== sock) return;
+    sterm.sock = null;
+    stermConn("Lost the connection to the shell. Reconnecting…");
+    const cur = current();
+    // Reconnect while the Terminal tab is still open on this workspace, with backoff.
+    if (cur && cur.name === sterm.for && state.tab === "shell" && sterm.retry < 5) {
+      sterm.retry += 1;
+      sterm.timer = setTimeout(() => { sterm.for = null; const c = current(); if (c) ensureSterm(c); }, 1000 * sterm.retry);
+    }
+  };
+  sterm.sock = sock;
+}
+
+function stermConn(text) {
+  clearTimeout(sterm.slow);
+  $("#sterm-conn").hidden = !text;
+  $("#sterm-conn-msg").textContent = text;
+}
+
+function disconnectSterm() {
+  stermConn("");
+  clearTimeout(sterm.timer);
+  const s = sterm.sock;
+  sterm.sock = null;
+  sterm.for = null;
+  if (s) s.close();
+}
+
+$("#sterm-conn-retry").addEventListener("click", () => { sterm.retry = 0; sterm.for = null; const w = current(); if (w) ensureSterm(w); });
 
 // ------------------------------------------------------------------ host shell
 
@@ -1196,7 +1295,6 @@ const HOME_PATH = () => "/";
 const FRAMES = {
   browser: VNC_PATH,
   vscode: () => "/code-server/?folder=/home/gem/workspace",
-  shell: () => "/terminal",
 };
 const frameEl = (tab) => $(`[data-panel="${tab}"] iframe`);
 

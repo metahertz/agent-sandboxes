@@ -238,15 +238,20 @@
       </div>
 
       <div class="panel" data-panel="shell" hidden>
-        <div class="panel-bar">
-          <span class="muted">A shell inside the sandbox container (user <code>gem</code>), not on the host. The project folder is <code>/home/gem/workspace</code>.</span>
-          <span class="spacer"></span>
-          <button class="btn" data-frame-reload>New session</button>
-          <button class="btn" data-frame-open>Open in new tab ↗</button>
+        <div id="sterm" class="term"></div>
+        <div class="term-keys" id="sterm-keys" role="toolbar" aria-label="Keys your phone's keyboard lacks">
+          <button type="button" data-key="scroll-up" title="Scroll back (tmux; Esc or scrolling to the bottom leaves)">▲ Scroll</button>
+          <button type="button" data-key="scroll-down" title="Scroll forward">▼ Scroll</button>
+          <button type="button" data-key="tab" title="Tab: complete">Tab</button>
+          <button type="button" data-key="esc" title="Esc">Esc</button>
+          <button type="button" data-key="up" title="Up">↑</button>
+          <button type="button" data-key="down" title="Down">↓</button>
+          <button type="button" data-key="ctrl-c" title="Ctrl-C">^C</button>
         </div>
-        <iframe class="frame" title="Container terminal" allow="clipboard-read; clipboard-write"></iframe>
-        <div class="overlay" hidden><p>The container isn't running.</p>
-          <button class="btn primary" data-act="container/start">Start container</button></div>
+        <div class="overlay" id="sterm-conn" hidden>
+          <p id="sterm-conn-msg"></p>
+          <button class="btn" type="button" id="sterm-conn-retry">Reconnect now</button>
+        </div>
       </div>
 
       <div class="panel" data-panel="access" hidden>
