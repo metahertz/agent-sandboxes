@@ -507,8 +507,57 @@ function setTheme(t) {
   try { if (t) localStorage.setItem("aio-theme", t); else localStorage.removeItem("aio-theme"); } catch { /* this page only */ }
   if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
   $$("[data-theme-set]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.themeSet === t)));
+  applyTermThemes();
 }
 $$("[data-theme-set]").forEach((b) => b.addEventListener("click", () => setTheme(b.dataset.themeSet)));
+
+// The resolved light/dark the page is showing: the chosen theme, or (Auto) the system's.
+function darkMode() {
+  const t = document.documentElement.dataset.theme;
+  if (t === "light") return false;
+  if (t === "dark") return true;
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
+}
+
+// xterm palettes that track the UI theme. Background/foreground come from the
+// same CSS vars the surrounding chrome uses (--term-bg/--term-fg); the 16 ANSI
+// colours are tuned per mode so programs' own colours stay legible on either.
+const TERM_ANSI = {
+  dark: { black: "#1b1b19", red: "#f87171", green: "#4ade80", yellow: "#fbbf24", blue: "#60a5fa",
+          magenta: "#e879f9", cyan: "#22d3ee", white: "#d6d6d0",
+          brightBlack: "#6b6b66", brightRed: "#fca5a5", brightGreen: "#86efac", brightYellow: "#fde68a",
+          brightBlue: "#93c5fd", brightMagenta: "#f0abfc", brightCyan: "#67e8f9", brightWhite: "#f5f5f0" },
+  light: { black: "#2a2723", red: "#b91c1c", green: "#15803d", yellow: "#b45309", blue: "#1d4ed8",
+           magenta: "#a21caf", cyan: "#0e7490", white: "#d6d6d0",
+           brightBlack: "#6b6b66", brightRed: "#dc2626", brightGreen: "#16a34a", brightYellow: "#d97706",
+           brightBlue: "#2563eb", brightMagenta: "#c026d3", brightCyan: "#0891b2", brightWhite: "#1d1d1b" },
+};
+
+function termTheme() {
+  const css = getComputedStyle(document.documentElement);
+  const dark = darkMode();
+  const bg = css.getPropertyValue("--term-bg").trim() || (dark ? "#111110" : "#fbfbf9");
+  const fg = css.getPropertyValue("--term-fg").trim() || (dark ? "#d6d6d0" : "#2a2723");
+  // Selection: a translucent tint of the foreground, so it reads on either background.
+  const sel = dark ? "rgba(255,255,255,0.22)" : "rgba(0,0,0,0.16)";
+  return { background: bg, foreground: fg, cursor: fg, cursorAccent: bg,
+           selectionBackground: sel, ...(dark ? TERM_ANSI.dark : TERM_ANSI.light) };
+}
+
+// Repaint both live xterms (Claude terminal, Host shell) when the theme changes.
+// The `term`/`host` holders are declared further down, so the bootstrap call
+// (before they exist) is a no-op; by the time a terminal is open this repaints it.
+function applyTermThemes() {
+  const theme = termTheme();
+  try { if (term.xterm) term.xterm.options.theme = theme; } catch { /* holders not initialised yet */ }
+  try { if (host.xterm) host.xterm.options.theme = theme; } catch { /* holders not initialised yet */ }
+}
+
+// Auto mode follows the OS; repaint when the OS flips while Auto is in effect.
+window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", () => {
+  if (!document.documentElement.dataset.theme) applyTermThemes();
+});
+
 setTheme(document.documentElement.dataset.theme || "");
 
 function setPill(el, label, value, tone) {
@@ -892,7 +941,7 @@ function initXterm() {
     fontSize: 13,
     scrollback: 5000,
     macOptionClickForcesSelection: true,   // tmux takes the mouse (wheel scrollback); Shift-drag elsewhere
-    theme: { background: css.getPropertyValue("--term-bg").trim() || "#1b1b19" },
+    theme: termTheme(),
   });
   term.fit = new FitAddon.FitAddon();
   term.xterm.loadAddon(term.fit);
@@ -1005,7 +1054,7 @@ function initHostXterm() {
     fontSize: 13,
     scrollback: 5000,
     macOptionClickForcesSelection: true,
-    theme: { background: css.getPropertyValue("--term-bg").trim() || "#1b1b19" },
+    theme: termTheme(),
   });
   host.fit = new FitAddon.FitAddon();
   host.xterm.loadAddon(host.fit);

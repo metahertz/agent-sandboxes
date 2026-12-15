@@ -11,7 +11,8 @@
   --ok: #15803d;
   --warn: #b45309;
   --bad: #b91c1c;
-  --term-bg: #1b1b19;
+  --term-bg: #fbfbf9;
+  --term-fg: #2a2723;
   --radius: 8px;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 }
@@ -31,6 +32,7 @@
     --warn: #fbbf24;
     --bad: #f87171;
     --term-bg: #111110;
+    --term-fg: #d6d6d0;
   }
 }
 :root[data-theme="dark"] {
@@ -47,6 +49,7 @@
   --warn: #fbbf24;
   --bad: #f87171;
   --term-bg: #111110;
+  --term-fg: #d6d6d0;
 }
 
 * { box-sizing: border-box; }
@@ -159,7 +162,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 .files a.dir::before { content: "▸ "; color: var(--accent); }
 .files .dl { color: var(--accent); }
 .files .note { color: var(--muted); padding: 20px; }
-.logs { flex: 1; margin: 0; overflow: auto; padding: 12px 20px; font: 12px/1.5 var(--mono); background: var(--term-bg); color: #d6d6d0; white-space: pre-wrap; word-break: break-all; }
+.logs { flex: 1; margin: 0; overflow: auto; padding: 12px 20px; font: 12px/1.5 var(--mono); background: var(--term-bg); color: var(--term-fg); white-space: pre-wrap; word-break: break-all; }
 
 /* phones: the sidebar folds into its header (a toggle naming what's open) */
 .nav-toggle { display: none; }
@@ -168,10 +171,10 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 @media (pointer: coarse), (max-width: 760px) {
   /* stays in sight while the terminal is: above the page's bottom edge, or the
      on-screen keyboard (--kb, from visualViewport in app.js, for iOS) */
-  .term-keys { display: flex; gap: 6px; padding: 6px 8px; overflow-x: auto; scrollbar-width: none; background: var(--term-bg); border-top: 1px solid #2a2a27; flex: none;
+  .term-keys { display: flex; gap: 6px; padding: 6px 8px; overflow-x: auto; scrollbar-width: none; background: var(--term-bg); border-top: 1px solid var(--line); flex: none;
                position: sticky; bottom: var(--kb, 0px); z-index: 4; }
-  .term-keys button { all: unset; flex: none; padding: 8px 12px; min-width: 2.2em; text-align: center; border-radius: 6px; background: #2a2a27; color: #e8e8e3; font: 13px/1 var(--mono); cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
-  .term-keys button:active { background: #3d3d38; }
+  .term-keys button { all: unset; flex: none; padding: 8px 12px; min-width: 2.2em; text-align: center; border-radius: 6px; background: var(--sunken); color: var(--fg); border: 1px solid var(--line); font: 13px/1 var(--mono); cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+  .term-keys button:active { background: var(--line); }
 }
 
 @media (max-width: 760px) {
