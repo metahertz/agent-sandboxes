@@ -146,17 +146,31 @@ acme_sync() {   # sets the outer `changed=1` when the ACME cert is (re)issued
   keyfile="$legopath/certificates/$primary.key"
   [[ -n "$caroot" ]] && export LEGO_CA_CERTIFICATES="$caroot"
 
-  local args=(--server "$dir" --accept-tos --key-type ec384 --path "$legopath" --http --http.port ":$httpport")
+  # lego 5.x: the subcommand (`run`) comes first and every flag follows it; the
+  # http-01 listen flag is --http.address (was --http.port); key type is EC384.
+  # There is no separate `renew` command any more — `run` obtains or renews, and
+  # --renew-force makes it reissue when we've decided a cert is due.
+  local args=(run --server "$dir" --accept-tos --key-type EC384 --path "$legopath" --http --http.address ":$httpport")
   [[ -n "$contact" ]] && args+=(--email "$contact")
   for d in "${adoms[@]}"; do args+=(--domains "$d"); done
 
-  # (Re)issue only if there's no cert or it expires within 30 days.
-  if ! { [[ -s "$crtfile" ]] && openssl x509 -in "$crtfile" -noout -checkend 2592000 >/dev/null 2>&1; }; then
-    if [[ -d "$legopath/accounts" && -s "$crtfile" ]]; then
-      lego "${args[@]}" renew --days 30 >&2 || echo "acme: renew failed" >&2
-    else
-      lego "${args[@]}" run >&2 || echo "acme: issuance failed" >&2
+  # (Re)issue if there's no cert, it expires within 30 days, or the configured
+  # ACME directory (CA) has changed since this cert was obtained. The last case
+  # covers switching e.g. staging -> production: the old cert is still unexpired
+  # but from the wrong CA, so an expiry-only check would never swap it.
+  local dirmark="$legopath/.directory" lastdir=""
+  [[ -r "$dirmark" ]] && lastdir="$(cat "$dirmark")"
+  if ! { [[ -s "$crtfile" && "$lastdir" == "$dir" ]] \
+         && openssl x509 -in "$crtfile" -noout -checkend 2592000 >/dev/null 2>&1; }; then
+    if [[ "$lastdir" != "$dir" ]]; then
+      rm -rf "$legopath/certificates" "$legopath/accounts"   # CA changed: start clean
     fi
+    if [[ -d "$legopath/accounts" && -s "$crtfile" ]]; then
+      lego "${args[@]}" --renew-force >&2 || echo "acme: renew failed" >&2
+    else
+      lego "${args[@]}" >&2 || echo "acme: issuance failed" >&2
+    fi
+    [[ -s "$crtfile" ]] && printf '%s' "$dir" > "$dirmark"
   fi
 
   if [[ -s "$crtfile" ]] && openssl x509 -in "$crtfile" -noout -checkend 2592000 >/dev/null 2>&1; then

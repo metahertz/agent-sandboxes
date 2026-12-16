@@ -13,8 +13,10 @@
 #   --microvm        also set up microVM workspaces: QEMU, virtiofsd, the kvm group,
 #                    and build the base image (bin/microvm-image, several minutes)
 #   --no-claude      don't install Claude Code
-#   --no-image       don't pull the AIO sandbox image now (about 13 GB; the first
-#                    workspace pulls it otherwise)
+#   --no-image       don't fetch the sandbox image now (~3 GB). The image is a local
+#                    build tag (compose.workspace.yaml, pull_policy: never), so with
+#                    --no-image no workspace can start until you provide it: pull the
+#                    GHCR build and retag it, or build it (bin/build-sandbox).
 #
 # What it does: apt packages (Docker, tmux, python3, …), the clone at
 # ~/agent-sandboxes, nono from its GitHub release (pinned in nono.lock,
@@ -63,7 +65,11 @@ die() { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
 . /etc/os-release
 [[ ${ID:-} == ubuntu ]] || die "This script is for Ubuntu (found ${PRETTY_NAME:-unknown})."
 command -v sudo >/dev/null || die "sudo is missing."
-sudo -v
+# Prime sudo. Passwordless sudo (cloud images: NOPASSWD, often with no account
+# password at all) satisfies `sudo -n true`; otherwise fall back to `sudo -v`,
+# which prompts when there's a tty. `sudo -v` alone fails on cloud images, where
+# it insists on interactive auth for an account that has no password.
+sudo -n true 2>/dev/null || sudo -v || die "This needs sudo: use a host with passwordless sudo, or run it over 'ssh -t' so sudo can prompt."
 
 ROOT="$HOME/agent-sandboxes"
 export AIO_ROOT="$ROOT"
@@ -125,8 +131,22 @@ sudo systemctl enable --now agent-sandboxes-proxy agent-sandboxes-ui agent-sandb
 
 if (( IMAGE )); then
   image=$(sed -n 's/^\s*image:\s*\(\S\+\).*/\1/p' compose.workspace.yaml | head -1)
-  say "Pulling $image (large; --no-image skips this)"
-  sudo docker pull -q "$image"
+  # The default image is a local, clean-room build tag (pull_policy: never), not
+  # a registry path, so it can't be pulled directly. CI publishes the same build
+  # to GHCR; a `# Pull source: <ref>` comment in the compose file names it. Pull
+  # that and retag to the local name so a fresh host has the image. (A plain
+  # registry image: with no Pull-source comment is pulled as-is.)
+  src=$(sed -n 's/^\s*#\s*Pull source:\s*\(\S\+\).*/\1/p' compose.workspace.yaml | head -1)
+  if sudo docker image inspect "$image" >/dev/null 2>&1; then
+    say "Sandbox image $image already present"
+  elif [[ -n $src ]]; then
+    say "Pulling $src and tagging it $image (large; --no-image skips this)"
+    sudo docker pull -q "$src"
+    sudo docker tag "$src" "$image"
+  else
+    say "Pulling $image (large; --no-image skips this)"
+    sudo docker pull -q "$image"
+  fi
 fi
 
 if (( HERMES )); then

@@ -170,8 +170,13 @@ fi
 
 # Things that take long or need a decision: say so, don't do them
 image=$(sed -n 's/^\s*image:\s*\(\S\+\).*/\1/p' compose.workspace.yaml | head -1)
+src=$(sed -n 's/^\s*#\s*Pull source:\s*\(\S\+\).*/\1/p' compose.workspace.yaml | head -1)
 if changed compose.workspace.yaml && ! docker image inspect "$image" >/dev/null 2>&1; then
-  note "compose.workspace.yaml now pins $image: docker pull $image (containers use it when recreated)"
+  if [[ -n $src ]]; then
+    note "compose.workspace.yaml now needs $image: docker pull $src && docker tag $src $image (containers use it when recreated)"
+  else
+    note "compose.workspace.yaml now pins $image: docker pull $image (containers use it when recreated)"
+  fi
 fi
 if changed microvm/ bin/microvm-image libexec/ssh-proxy-connect; then
   note "The microVM guest changed: bin/microvm-image rebuilds the base image (new VMs only)."

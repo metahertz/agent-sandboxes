@@ -12,6 +12,10 @@ services:
     # Clean-room, fully buildable + SBOM-attested replacement, built locally by
     # bin/build-sandbox (sandbox/Dockerfile, pins in sandbox.lock). Same API as
     # the upstream image, with the ?x=.js auth bypass structurally fixed.
+    # Pull source: ghcr.io/metahertz/agent-sandboxes/sandbox:dev
+    #   CI publishes this image's build to GHCR; bin/install-host and
+    #   bin/update-host pull that and retag it to the local name below (since
+    #   pull_policy is never, Docker won't fetch it on its own).
     # Rollback: image: ghcr.io/agent-infra/sandbox:1.11.0
     image: agent-sandboxes/sandbox:dev
     pull_policy: never                          # local image; never fetch from a registry

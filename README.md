@@ -137,7 +137,11 @@ flowchart LR
 
 Requires Linux with Landlock, Docker + compose, nono (the release in `nono.lock`, 0.82 for
 network rules and approvals: `bin/install-nono`), tmux, python3 (3.11+), openssl and
-Claude Code; `smbclient` and `zstd` for backups. Paths assume a clone at `~/agent-sandboxes` and the unit's user `metahertz`
+Claude Code; `smbclient` and `zstd` for backups. **amd64 only** — the sandbox image's
+browser (Chrome for Testing) has no arm64 build, so Graviton/arm64 hosts can't run the
+sandbox container. microVM workspaces additionally need hardware virtualisation
+(`/dev/kvm`); on cloud providers that usually means a bare-metal instance (a plain EC2
+VM, for example, has no `/dev/kvm`). Paths assume a clone at `~/agent-sandboxes` and the unit's user `metahertz`
 (uid 1000); edit the unit and `nono/claude-browser.jsonc` hook path otherwise.
 
 On a fresh Ubuntu host (24.04+), `bin/install-host` does all of the below for the user that
@@ -158,7 +162,13 @@ nono pull nolabs-ai/claude
 mkdir -p ~/.config/nono/{profiles,hooks}
 cp nono/claude-browser.jsonc ~/.config/nono/profiles/
 install -m 700 nono/aio-env.sh ~/.config/nono/hooks/
-docker pull ghcr.io/agent-infra/sandbox:1.11.0
+
+# The sandbox image is a local, clean-room build tag (compose.workspace.yaml,
+# pull_policy: never), not a registry path. Pull CI's published build from GHCR
+# and retag it to that local name (bin/install-host does this for you):
+docker pull ghcr.io/metahertz/agent-sandboxes/sandbox:dev
+docker tag  ghcr.io/metahertz/agent-sandboxes/sandbox:dev agent-sandboxes/sandbox:dev
+# (or build it locally from source: bin/build-sandbox)
 
 cp ui/extra-hostnames.example ui/extra-hostnames   # optional: add the host's DNS name
 
@@ -436,7 +446,7 @@ runs in a VM of its own, as `dev` with passwordless sudo and Docker, in `/projec
   the guest's relay hands to the container, so the Browser, VS Code and Terminal tabs work
   through the UI as usual; the Files tab runs `docker exec` over the VM's ssh. The first
   start copies the image from the host's Docker (`docker save | docker load`, about
-  13 GB, a few minutes; `bin/microvm load-image`), so no registry needs allowing. With it,
+  3 GB, a minute or two; `bin/microvm load-image`), so no registry needs allowing. With it,
   the VM's memory default is 5G (the container's 2G plus 3G) and its disk 48G (sparse; the
   guest grows its filesystem at boot). Off by default. Its size is set as for a sandbox
   workspace's container (below).
@@ -924,6 +934,26 @@ The agent signs in one of two ways:
 - **HTTPS certificate** (*Settings*): download the UI's CA (`/ca.crt`) with its SHA-256
   fingerprint, to trust it in your browser or system. For 30 days after a new CA is made
   (e.g. moved to P-384 by the key policy) the card says to import it again.
+- **Public certificate (ACME), optional:** instead of the self-signed CA, the UI can obtain
+  its server certificate from any ACME CA — public (Let's Encrypt) or internal (stepCA) — so
+  browsers trust it with nothing to import. One-time: `bin/install-acme` (installs the pinned
+  `lego` client and gives it `cap_net_bind_service` for the challenge on :80), then copy
+  `ui/acme.env.example` to `ui/acme.env` and set `ACME_DIRECTORY` (and `ACME_DOMAINS`, else
+  this host's public DNS names from `hostname -f` + `ui/extra-hostnames`). `bin/sandbox-ui-cert`
+  — run by the UI at start and on the daily refresh — issues and renews it; the self-signed
+  CA stays as the SNI fallback for `localhost` / `<name>.localhost` / IP, and if issuance ever
+  fails the UI keeps serving the self-signed cert and retries, so there's no boot outage.
+  - **The challenge is http-01 on :80**, so the ACME CA must reach this host on TCP/80 for
+    every requested name — open inbound 80 (and 443 to browse) on any cloud firewall /
+    security group. Let's Encrypt validates from many IPs, so 80 must be open to the internet,
+    not a single source. For a public cert the name must resolve publicly to this host.
+  - **Test against staging first:** `ACME_DIRECTORY=https://acme-staging-v02.api.letsencrypt.org/directory`
+    (no rate limits), confirm it issues, then switch to
+    `https://acme-v02.api.letsencrypt.org/directory` for the real cert. Switching the CA
+    forces a reissue even though the old cert is still valid (`bin/sandbox-ui-cert` records
+    which directory issued the current cert and reissues when it changes).
+  - **An internal CA** (stepCA): point `ACME_DIRECTORY` at its ACME provisioner and set
+    `ACME_CA_ROOT` to a PEM of its root so the client trusts the directory's HTTPS endpoint.
 - **Key policy** (*Settings*): every key this host makes, holds or pins, checked against
   the [key policy](#key-policy), with what to do about each one below it.
 - **Sandbox notes** (*Settings*): edit the CLAUDE.md block described above; *Reset to

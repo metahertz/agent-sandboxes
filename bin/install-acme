@@ -10,7 +10,7 @@
 set -euo pipefail
 
 ROOT="${AIO_ROOT:-$HOME/agent-sandboxes}"
-VERSION="v4.21.0"                 # github.com/go-acme/lego release (confirm/bump deliberately)
+VERSION="v5.10.3"                 # github.com/go-acme/lego release (confirm/bump deliberately)
 DEST=/usr/local/bin/lego
 
 case "$(uname -m)" in
@@ -25,7 +25,10 @@ tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 
 echo "Downloading lego ${VERSION} (${arch})…"
 curl -fsSL "$base/${tarball}" -o "$tmp/${tarball}"
-curl -fsSL "$base/lego_${VERSION}_checksums.txt" -o "$tmp/checksums.txt"
+# The checksums file drops the leading "v" from the version
+# (lego_5.10.3_checksums.txt), while the tarballs keep it
+# (lego_v5.10.3_linux_amd64.tar.gz).
+curl -fsSL "$base/lego_${VERSION#v}_checksums.txt" -o "$tmp/checksums.txt"
 
 # Verify the tarball against the release's published checksum.
 ( cd "$tmp" && grep -E "  ${tarball}\$" checksums.txt | sha256sum -c - ) \
