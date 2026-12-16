@@ -15,6 +15,31 @@ if [ -n "${HTTPS_PROXY:-}${PROXY_SERVER:-}" ]; then
     PROXY_ARGS="--proxy-server=http://127.0.0.1:${EGRESS_PROXY_PORT:-8118} --proxy-bypass-list=${bypass}"
 fi
 
+# Make the built-in PDF viewer actually render. Chrome 131 displays PDFs in an
+# out-of-process iframe (the PdfOopif feature), which needs site isolation - but
+# the browser MCP server launches Chrome with site isolation disabled (it passes
+# --disable-site-isolation-trials and --disable-features=...,site-per-process for
+# automation). With no isolation the PDF OOPIF can never spawn, so every PDF - a
+# file:// path or a downloaded one - renders as a blank page. Forcing the legacy
+# in-process PDF viewer (disable PdfOopif) makes PDFs display, with no security
+# regression: site isolation, which PdfOopif would have relied on, is already off.
+#
+# Merge PdfOopif into whatever --disable-features the MCP server already passes
+# (rather than add a second --disable-features switch, whose precedence against
+# the first is version-dependent) by rewriting that argument in place. If the
+# server passes none, append our own.
+pdfoopif_merged=0
+n=$#
+while [ "$n" -gt 0 ]; do
+    a="$1"; shift
+    case "$a" in
+        --disable-features=*) a="${a},PdfOopif"; pdfoopif_merged=1 ;;
+    esac
+    set -- "$@" "$a"
+    n=$((n - 1))
+done
+[ "$pdfoopif_merged" -eq 1 ] || set -- "$@" "--disable-features=PdfOopif"
+
 exec /opt/chrome/chrome-linux64/chrome \
     --no-sandbox \
     --disable-dev-shm-usage \
