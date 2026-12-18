@@ -134,11 +134,16 @@ LABEL org.opencontainers.image.source=https://github.com/metahertz/agent-sandbox
 # Desktop + terminal stack for the UI's browser/VS Code/shell tabs. Signed
 # archive only, same trust path as the base packages. novnc's full client is
 # vnc.html; the project requests /vnc/index.html, so alias it.
+# dmz-cursor-theme ships an X cursor theme (and, as the only one installed,
+# becomes the default via update-alternatives -> /usr/share/icons/default). With
+# no theme at all, Chrome's Ozone/X11 backend can't load left_ptr and draws a
+# corrupt square for the pointer in the noVNC view; this gives it a real cursor.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update \
  && apt-get install -y --no-install-recommends \
         xvfb x11vnc openbox novnc websockify ttyd \
+        dmz-cursor-theme \
  && rm -rf /var/lib/apt/lists/* \
  && ln -sf /usr/share/novnc/vnc.html /usr/share/novnc/index.html
 

@@ -24,16 +24,23 @@ fi
 # in-process PDF viewer (disable PdfOopif) makes PDFs display, with no security
 # regression: site isolation, which PdfOopif would have relied on, is already off.
 #
-# Merge PdfOopif into whatever --disable-features the MCP server already passes
-# (rather than add a second --disable-features switch, whose precedence against
-# the first is version-dependent) by rewriting that argument in place. If the
-# server passes none, append our own.
+# Rewrite the MCP server's own arguments in one pass:
+#
+#  - Merge PdfOopif into whatever --disable-features it already passes (rather
+#    than add a second --disable-features switch, whose precedence against the
+#    first is version-dependent). If it passes none, we append our own below.
+#  - Drop its --window-size / --window-position. The server passes a bogus
+#    --window-size=0,90, and because Chrome takes the *last* occurrence of a
+#    switch it would win over the geometry we set below, collapsing the browser
+#    into a tiny sliver of the Xvfb display. Stripping them leaves ours (which
+#    fill the 1280x800 display) as the only geometry Chrome sees.
 pdfoopif_merged=0
 n=$#
 while [ "$n" -gt 0 ]; do
     a="$1"; shift
     case "$a" in
         --disable-features=*) a="${a},PdfOopif"; pdfoopif_merged=1 ;;
+        --window-size=*|--window-position=*) n=$((n - 1)); continue ;;
     esac
     set -- "$@" "$a"
     n=$((n - 1))
