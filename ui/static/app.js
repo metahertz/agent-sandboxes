@@ -1596,7 +1596,7 @@ async function loadBuilds(fresh = false) {
   bstate.signing = r.signing || [];
   $("#b-status").textContent = !r.host ? "No build host set up yet: Build workers → Apple builds."
     : !r.connected ? `Build host ${r.host}: not connected${r.error ? ` (${r.error})` : ""}`
-      : `Build host ${r.host} · Mac workers: ${r.workers.map((x) => `${x.name} (${x.online ? "online" : "offline"})`).join(", ") || "none yet"}`
+      : `Build host ${r.host} · Mac workers: ${r.workers.map((x) => `${x.name} (${x.online ? "online" : "offline"}${x.xcode ? `, Xcode ${x.xcode}` : ""})`).join(", ") || "none yet"}`
         + (online.length ? "" : " · jobs wait in the queue until a worker is online");
   bstate.jobs = r.jobs;
   const head = el("tr", {}, ...["Build", "Action", "Scheme", "Commit", "State", "Time", "Worker"].map((h) => el("th", { textContent: h })));
@@ -1795,6 +1795,7 @@ async function loadBuildHost() {
       loadBuildHost();
     });
     const facts = [hb.online ? "online" : hb.seen ? `offline, last seen ${when(hb.seen)}` : "never connected",
+      hb.xcode && `Xcode ${hb.xcode}`,
       hb.macos && `macOS ${hb.macos}`, hb.tart, hb.max_vms && `up to ${hb.max_vms} VM(s)`,
       hb.running?.length && `running ${hb.running.length}`, hb.image].filter(Boolean).join(" · ");
     const jc = r.jumpCerts?.[n];

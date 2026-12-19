@@ -58,6 +58,10 @@ DEFAULTS = {
     "pinned": False,                    # known_hosts holds the hosts' keys from the installer: no trust on first use
     "key": "~/.aio-build/worker_key", "known_hosts": "~/.aio-build/known_hosts",
     "image": "ghcr.io/cirruslabs/macos-sequoia-xcode:latest",
+    "xcode": "",                        # the Xcode version this image offers, e.g. "16.2": declared, not probed
+                                        # (the Xcode is inside the VM image). Reported to the build host, which
+                                        # routes a job that asks for this version only to a worker that declares
+                                        # it. "" means the worker takes jobs that name no version.
     "max_vms": 1,                       # Apple's licence: at most 2 macOS VMs per Mac
     "tart": "tart",
     "run_args": ["--no-graphics"],      # e.g. "--net-softnet" to keep the VM off your LAN
@@ -94,6 +98,7 @@ OPTIONAL_RULES = {
     "upload": re.compile(r"^(yes|no)$"),
     "identity": re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$"),
     "team": re.compile(r"^[A-Z0-9]{10}$"),
+    "xcode": re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$"),  # routing only; nothing is built from it
 }
 SEAL_KEY = Path("~/.aio-build/seal.pem").expanduser()
 
@@ -196,6 +201,7 @@ class Worker:
         self.lock = threading.Lock()
         self.work = Path(cfg["work"]).expanduser()
         self.facts = {"host": socket.gethostname(), "version": VERSION, "image": cfg["image"],
+                      "xcode": str(cfg.get("xcode", "")).strip(),
                       "max_vms": cfg["max_vms"], "tart": self.out([cfg["tart"], "--version"]),
                       "macos": self.out(["sw_vers", "-productVersion"])}
 

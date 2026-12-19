@@ -3,8 +3,14 @@
 # the user whose Tart VMs it should use; Apple silicon, macOS 13+):
 #
 #   buildhost/install-worker --host aiogit@sandbox.example.com [--port 22] \
-#       [--name mac-mini] [--image ghcr.io/cirruslabs/macos-sequoia-xcode:latest] [--max-vms 1] \
+#       [--name mac-mini] [--image ghcr.io/cirruslabs/macos-sequoia-xcode:latest] [--xcode 16.2] [--max-vms 1] \
 #       [--known-hosts <base64>] [--jump aio-buildjump@vps.example.com [--jump-port 22]] [--new-key]
+#
+# --xcode: the Xcode version this worker's image offers, e.g. 16.2 (it isn't
+#   probed — the Xcode is inside the VM image). A workspace can then ask
+#   apple_build to run its job on this version; the build host routes it only
+#   to a worker that declares it. Leave it out and the worker takes jobs that
+#   name no version.
 #
 # --known-hosts: the hosts' keys (known_hosts lines, base64), as the web UI
 #   fills in: the Mac then never trusts a key on first contact.
@@ -27,13 +33,14 @@
 set -euo pipefail
 
 HOST=""; PORT=22; NAME=$(scutil --get LocalHostName 2>/dev/null | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-\n' '-' || hostname -s)
-IMAGE=ghcr.io/cirruslabs/macos-sequoia-xcode:latest; MAXVMS=1; KNOWN=""; JUMP=""; JUMPPORT=22; NEWKEY=0
+IMAGE=ghcr.io/cirruslabs/macos-sequoia-xcode:latest; MAXVMS=1; KNOWN=""; JUMP=""; JUMPPORT=22; NEWKEY=0; XCODE=""
 while (($#)); do
   case $1 in
     --host) HOST=$2; shift 2 ;;
     --port) PORT=$2; shift 2 ;;
     --name) NAME=$2; shift 2 ;;
     --image) IMAGE=$2; shift 2 ;;
+    --xcode) XCODE=$2; shift 2 ;;
     --max-vms) MAXVMS=$2; shift 2 ;;
     --known-hosts) KNOWN=$2; shift 2 ;;
     --jump) JUMP=$2; shift 2 ;;
@@ -47,6 +54,7 @@ done
 [[ $NAME =~ ^[a-z0-9][a-z0-9-]{0,29}$ ]] || { echo "--name: lowercase letters, digits and - ($NAME)" >&2; exit 2; }
 [[ $PORT =~ ^[0-9]+$ && $JUMPPORT =~ ^[0-9]+$ ]] || { echo "--port, --jump-port: numbers" >&2; exit 2; }
 [[ -z $JUMP || $JUMP =~ ^[a-z_][a-z0-9_-]*@[A-Za-z0-9.:-]+$ ]] || { echo "--jump: user@host ($JUMP)" >&2; exit 2; }
+[[ -z $XCODE || $XCODE =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ ]] || { echo "--xcode: a version label, e.g. 16.2 ($XCODE)" >&2; exit 2; }
 [[ $(uname -s) == Darwin ]] || { echo "this is for the Mac" >&2; exit 1; }
 TART=$(command -v tart || true)
 [[ -n $TART ]] || { echo "Tart isn't installed: see https://tart.run" >&2; exit 1; }
@@ -88,6 +96,7 @@ if [[ ! -f $D/config.json ]]; then
   "pinned": $PINNED,
   "key": "~/.aio-build/worker_key",
   "image": "$IMAGE",
+  "xcode": "$XCODE",
   "max_vms": $MAXVMS,
   "tart": "$TART",
   "run_args": $RUNARGS,
@@ -96,13 +105,16 @@ if [[ ! -f $D/config.json ]]; then
 EOF
   chmod 600 "$D/config.json"
 else
-  # your settings stay; the connection is what this command says
-  "$PY" - "$D/config.json" "$HOST" "$PORT" "$JUMP" "$JUMPPORT" "$PINNED" <<'PYEOF'
+  # your settings stay; the connection is what this command says (and --xcode, if given)
+  "$PY" - "$D/config.json" "$HOST" "$PORT" "$JUMP" "$JUMPPORT" "$PINNED" "$XCODE" <<'PYEOF'
 import json, sys
-path, host, port, jump, jport, pinned = sys.argv[1:]
+path, host, port, jump, jport, pinned, xcode = sys.argv[1:]
 c = json.load(open(path))
 c.update(host=host, port=int(port), jump=jump, jump_port=int(jport), key="~/.aio-build/worker_key")
 c["pinned"] = pinned == "true"      # no keys given: the old ones may be for another host
+c.setdefault("xcode", "")
+if xcode:                           # only when --xcode was passed; otherwise keep what's there
+    c["xcode"] = xcode
 if jump and "--net-softnet" not in c.get("run_args", []):
     print('note: builds now come from another network: consider "--net-softnet" in run_args (VMs off this LAN)')
 with open(path, "w") as f:

@@ -97,6 +97,10 @@ OPTIONAL_RULES = {
     "upload": re.compile(r"^(yes|no)$"),
     "identity": re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$"),
     "team": re.compile(r"^[A-Z0-9]{10}$"),
+    # The Xcode version a job requires: only a worker that declares exactly this
+    # string (its config.json "xcode", reported in the heartbeat) claims the job
+    # in cmd_next. A free label, e.g. "16.2"; nothing is built from it.
+    "xcode": re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$"),
 }
 MAX_SEAL = 2 << 20
 
@@ -568,13 +572,22 @@ def cmd_jump_cert_get(worker: str):
 
 
 def cmd_next(worker: str):
-    """Claim the oldest queued job, atomically (a create-only ref)."""
+    """Claim the oldest queued job this worker can run, atomically (a create-only
+    ref). A job that requires an Xcode version (spec "xcode") goes only to a
+    worker that declares exactly that version in its heartbeat; a job with no
+    requirement goes to any worker."""
+    my_xcode = read_json(STATE / "workers" / f"{worker}.json").get("xcode", "")
     queued = []
     for p in REPOS.glob("*.git"):
         ws = p.name[:-4]
         if WS_RE.match(ws):
             queued += [j for j in jobs(ws, 200, summaries=False) if j["state"] == "queued"]
-    for j in sorted(queued, key=lambda j: (j["submitted"], j["id"])):
+
+    def mine(j: dict) -> bool:
+        want = j["spec"].get("xcode", "")
+        return not want or want == my_xcode
+
+    for j in sorted((j for j in queued if mine(j)), key=lambda j: (j["submitted"], j["id"])):
         repo = REPOS / f"{j['workspace']}.git"
         tag = git(repo, "rev-parse", f"refs/tags/build/{j['id']}").decode().strip()
         zero = "0" * len(tag)

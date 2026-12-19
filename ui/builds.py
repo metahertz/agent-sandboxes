@@ -62,6 +62,11 @@ SPEC_RULES = {
 }
 FINAL = {"passed", "failed", "error", "cancelled", "timeout", "abandoned"}
 TEAM_RE = re.compile(r"^[A-Z0-9]{10}$")
+# A version label a worker declares (config.json "xcode"), and that a job may
+# require: the build host routes a job with an "xcode" only to a worker that
+# declares exactly that string. A free label (e.g. "16.2", "16.3 beta"); nothing
+# builds a shell command from it.
+XCODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$")
 METHODS = ("app-store-connect", "release-testing", "debugging", "enterprise")
 
 # Screenshot plans (run and screenshots jobs), checked the same way by
@@ -466,6 +471,11 @@ def clean_spec(params: dict) -> dict:
         if spec["action"] != "archive" or not TEAM_RE.match(team):
             raise BuildError("team: an archive's 10-character Apple team ID")
         spec["team"] = team
+    xcode = str(params.get("xcode") or "").strip()
+    if xcode:
+        if not XCODE_RE.match(xcode):
+            raise BuildError("xcode: a worker's declared version, e.g. 16.2")
+        spec["xcode"] = xcode
     t = params.get("timeout_min", 60)
     try:
         t = int(t)
@@ -518,6 +528,13 @@ async def submit(ws: str, ws_dir: str, params: dict, by: str) -> dict:
     if not config()["host"]:
         raise BuildError("No build host is set up (Build workers → Apple builds)")
     spec = clean_spec(params)
+    if want := spec.get("xcode"):
+        # Route by version: the job will only be claimed by a worker that
+        # declares this exact version. Catch a typo here (while we know the
+        # workers) rather than letting it wait in the queue forever.
+        have = sorted({w.get("xcode", "") for w in monitor.workers() if w.get("xcode")})
+        if have and want not in have:
+            raise BuildError(f"xcode {want}: no worker offers it. Available: {', '.join(have)}")
     ref = str(params.get("ref") or "HEAD").strip()
     sub = str(params.get("repo") or "").strip().strip("/")
     if not REF_RE.match(ref) or ".." in ref:
@@ -1055,7 +1072,9 @@ def remove_workspace(ws: str):
 INSTRUCTIONS = (
     "Builds and tests Apple apps (iOS, macOS) with Xcode on a Mac build worker, each job in a fresh macOS "
     "VM that is deleted afterwards. It builds a commit of this workspace's git repository (HEAD by default): "
-    "commit your changes first, uncommitted changes aren't sent. Typical loop: apple_build, then "
+    "commit your changes first, uncommitted changes aren't sent. There may be several workers on different "
+    "Xcode versions: build_status (no id) lists each worker's version, and apple_build's xcode argument pins a "
+    "job to a worker that offers that version. Typical loop: apple_build, then "
     "build_status with wait_seconds until it finishes, then build_log / build_result. Builds are unsigned "
     "(ad-hoc). Signing, with an identity the user assigned to this workspace (you never get its keys): "
     "export_build signs an archive build on the Mac with Xcode, and can upload it to TestFlight; sign_ipa "
@@ -1087,6 +1106,9 @@ TOOLS = [
          "repo": {"type": "string", "description": "the repo's folder within the project, if not the top"},
          "team": {"type": "string", "description": "archive only: the Apple team ID (DEVELOPMENT_TEAM), "
                                                    "e.g. that of the signing identity"},
+         "xcode": {"type": "string", "description": "require a particular Xcode version, e.g. '16.2': the job "
+                                                    "runs only on a worker that offers it (build_status with no "
+                                                    "id lists each worker's version). Omit to use any worker."},
          "devices": {"type": "array", "items": {"type": "string"}, "maxItems": 4,
                      "description": "run / screenshots: Simulator device names to take screenshots on, e.g. "
                                     "['iPhone 16 Pro Max', 'iPad Pro 13-inch (M4)'] (the App Store sizes); "
@@ -1146,7 +1168,8 @@ TOOLS = [
          "output": {"type": "string", "description": "file name to write (default: <app>-<identity>.ipa)"}}}},
     {"name": "build_status",
      "description": "One build's state (queued, running, passed, failed, error, cancelled, timeout), or with no id "
-                    "the recent builds and whether a Mac worker is online. wait_seconds (up to 100) waits for "
+                    "the recent builds and each Mac worker: whether it is online and the Xcode version it offers "
+                    "(pass that to apple_build's xcode to pin a job to it). wait_seconds (up to 100) waits for "
                     "the build to finish first; call it again to keep waiting.",
      "inputSchema": {"type": "object", "properties": {
          "id": {"type": "string"}, "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 100}}}},
@@ -1202,16 +1225,25 @@ async def tool_call(ws: str, ws_dir: str, name: str, args: dict) -> dict:
     try:
         if name == "apple_build":
             j = await submit(ws, ws_dir, args, "agent")
-            online = [w["name"] for w in monitor.workers() if w.get("online")]
-            note = "" if online else " No Mac worker is online right now: it waits in the queue until one is."
+            want = j["spec"].get("xcode")
+            if want:
+                ok = [w["name"] for w in monitor.workers() if w.get("online") and w.get("xcode") == want]
+                note = "" if ok else (f" No online worker offers Xcode {want} right now: it waits in the "
+                                      "queue until one does.")
+            else:
+                online = [w["name"] for w in monitor.workers() if w.get("online")]
+                note = "" if online else " No Mac worker is online right now: it waits in the queue until one is."
+            on = f", Xcode {want}" if want else ""
             return text(f"Queued build {j['id']} ({j['spec']['action']} {j['spec']['scheme']} at "
-                        f"{j['commit'][:10]}).{note} Next: build_status with id and wait_seconds.")
+                        f"{j['commit'][:10]}{on}).{note} Next: build_status with id and wait_seconds.")
         if name == "build_status":
             jid = str(args.get("id") or "")
             if not jid:
                 jobs = monitor.jobs(ws)[:15]
-                ws_line = ", ".join(f"{w['name']} ({'online' if w.get('online') else 'offline'})"
-                                    for w in monitor.workers()) or "none"
+                ws_line = ", ".join(
+                    f"{w['name']} ({'online' if w.get('online') else 'offline'}"
+                    + (f", Xcode {w['xcode']}" if w.get("xcode") else "") + ")"
+                    for w in monitor.workers()) or "none"
                 head = (f"Build host: {'connected' if monitor.connected else 'not connected: ' + monitor.error}. "
                         f"Mac workers: {ws_line}.")
                 return text(head + "\n" + ("\n".join(job_line(j) for j in jobs) or "No builds yet."))
