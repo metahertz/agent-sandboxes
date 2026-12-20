@@ -290,8 +290,14 @@ class Worker:
     def seal_key(self) -> dict:
         """This worker's RSA seal key (made once), its public half and an ssh
         signature over it with the worker's key: what the UI encrypts export
-        keys to, after checking the signature against the key it added."""
+        keys to, after checking the signature against the key it added. The
+        signature is re-made whenever the worker's ssh key changes — a re-install
+        or --new-key rotates it, and the UI re-pins the new one with "Replace
+        key". A signature left over from the old key would fail that check, and
+        every export would be refused until it's refreshed."""
         pub = SEAL_KEY.with_suffix(".pub.pem")
+        sig = pub.with_name(pub.name + ".sig")
+        signer = SEAL_KEY.with_name("seal.signer.pub")   # the ssh key that signed sig
         if not SEAL_KEY.is_file():
             SEAL_KEY.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             old = os.umask(0o077)
@@ -300,14 +306,34 @@ class Worker:
             finally:
                 os.umask(old)
             pub.unlink(missing_ok=True)
-        sig = pub.with_name(pub.name + ".sig")
-        if not pub.is_file() or not sig.is_file():
+        if not pub.is_file():
             subprocess.run(["openssl", "rsa", "-in", str(SEAL_KEY), "-pubout", "-out", str(pub)], check=True,
                            capture_output=True)
             sig.unlink(missing_ok=True)
+        cur = self.ssh_pubkey()
+        recorded = signer.read_text().strip() if signer.is_file() else ""
+        if not sig.is_file() or (cur and cur != recorded):
+            sig.unlink(missing_ok=True)
             subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", "aio-seal", "-f",
                             str(Path(self.cfg["key"]).expanduser()), str(pub)], check=True, capture_output=True)
+            if cur:
+                tmp = signer.with_name(signer.name + ".tmp")
+                tmp.write_text(cur + "\n")
+                tmp.replace(signer)
         return {"pem": pub.read_text(), "sig": sig.read_text()}
+
+    def ssh_pubkey(self) -> str:
+        """The worker's current ssh public key ("type base64"), so seal_key can
+        tell when it's been rotated. Empty if it can't be read."""
+        key = Path(self.cfg["key"]).expanduser()
+        pubf = key.with_name(key.name + ".pub")
+        try:
+            txt = pubf.read_text() if pubf.is_file() else subprocess.run(
+                ["ssh-keygen", "-y", "-f", str(key)], check=True, capture_output=True, text=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        parts = txt.split()
+        return " ".join(parts[:2]) if len(parts) >= 2 else ""
 
     def unseal(self, sealed: bytes, dest: Path):
         """The export's keys: RSA-OAEP unwraps the AES and HMAC keys, the HMAC
