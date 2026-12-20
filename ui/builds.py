@@ -887,6 +887,14 @@ async def remove_worker(name: str):
         save_jump_certs(certs)
 
 
+async def reprobe_worker(name: str):
+    """Ask a worker to read its image's Xcode version again (it does so when a
+    slot is free). Needs a worker new enough to auto-probe."""
+    if not WORKER_RE.match(name):
+        raise BuildError("bad worker name")
+    await call_json("reprobe", name)
+
+
 # ---------------------------------------------------------------- into the workspace
 # The project folder is the agent's: any part of the path below it may be a
 # symlink it planted. Every step is opened relative to the last with

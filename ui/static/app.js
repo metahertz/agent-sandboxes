@@ -1795,9 +1795,18 @@ async function loadBuildHost() {
       loadBuildHost();
     });
     const facts = [hb.online ? "online" : hb.seen ? `offline, last seen ${when(hb.seen)}` : "never connected",
-      hb.xcode && `Xcode ${hb.xcode}`,
+      hb.xcode ? `Xcode ${hb.xcode}` : hb.probing ? "probing Xcode…" : hb.seen && "Xcode unknown",
       hb.macos && `macOS ${hb.macos}`, hb.tart, hb.max_vms && `up to ${hb.max_vms} VM(s)`,
       hb.running?.length && `running ${hb.running.length}`, hb.image].filter(Boolean).join(" · ");
+    // ask the worker to read its image's Xcode version again (new-enough workers auto-probe)
+    const reprobe = el("button", { className: "btn ghost", type: "button", textContent: "Re-probe" });
+    reprobe.addEventListener("click", async () => {
+      try {
+        await api("POST", `builds/workers/${encodeURIComponent(n)}/reprobe`);
+        bhMsg(hb.online ? `Asked ${n} to re-probe its Xcode version; it updates when a VM is free.`
+          : `${n} will re-probe when it next connects.`);
+      } catch (e) { bhMsg(e.message, true); }
+    });
     const jc = r.jumpCerts?.[n];
     let certBox = null;
     if (jc) {
@@ -1827,7 +1836,7 @@ async function loadBuildHost() {
     return el("div", { className: "keyrow" },
       el("div", { className: "bh-worker" }, el("strong", { textContent: n }), el("div", { className: "muted", textContent: facts }),
         weak ? el("div", { className: "policy-weak", textContent: "Its key is below the key policy: install the worker again on the Mac (same command), then Replace key." }) : "",
-        certBox), el("div", { className: "row" }, replace, del));
+        certBox), el("div", { className: "row" }, reprobe, replace, del));
   });
   if (!rows.length) rows.push(el("p", { className: "muted", textContent: r.connected ? "No workers yet: add one below." : "Connect to the build host to see its workers." }));
   $("#bh-workers").replaceChildren(...rows);

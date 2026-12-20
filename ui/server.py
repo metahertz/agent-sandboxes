@@ -4020,6 +4020,9 @@ async def builds_api(req: Request, parts: list[str], w):
         if len(parts) == 2 and parts[0] == "workers" and m == "DELETE":
             await builds.remove_worker(parts[1])
             return await send_json(w, {"ok": True})
+        if len(parts) == 3 and parts[0] == "workers" and parts[2] == "reprobe" and m == "POST":
+            await builds.reprobe_worker(parts[1])
+            return await send_json(w, {"ok": True})
     except (builds.BuildError, ValueError, TypeError) as e:
         return await send_json(w, {"error": str(e)}, 400)
     return await respond(w, 404, "Not found\n")

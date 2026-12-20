@@ -14,7 +14,8 @@ Keys and what each may do:
       push to <workspace>.git: only new tags build/<id> (an annotated tag
         whose message is the job, checked here) and release/<name>
       status, watch, log, result, file, cancel, abandon, workers,
-      add-worker, remove-worker, seal (an export job's keys, sealed for the
+      add-worker, remove-worker, reprobe (ask a worker to re-read its image's
+      Xcode version), seal (an export job's keys, sealed for the
       workers, before its tag), jump-cert (a worker's certificate for the
       sharing relay's VPS, signed by the UI), ui-key-replace (its own key
       for a new one, on stdin)
@@ -628,21 +629,27 @@ def cmd_heartbeat(worker: str):
         info = json.loads(sys.stdin.read(65536) or "{}")
     except ValueError:
         info = {}
-    keep = {k: info[k] for k in ("host", "tart", "xcode", "macos", "max_vms", "running", "image", "version")
-            if k in info}
+    keep = {k: info[k] for k in ("host", "tart", "xcode", "macos", "max_vms", "running", "image", "version",
+                                 "probing") if k in info}
     keep["seen"] = time.time()
     (STATE / "workers").mkdir(parents=True, exist_ok=True)
     p = STATE / "workers" / f"{worker}.json"
     old = read_json(p)
     p.write_text(json.dumps(keep))
-    if old.get("running") != keep.get("running") or time.time() - old.get("seen", 0) > STALE_AFTER:
+    if old.get("running") != keep.get("running") or old.get("xcode") != keep.get("xcode") \
+            or old.get("probing") != keep.get("probing") or time.time() - old.get("seen", 0) > STALE_AFTER:
         bump()
     cancel = []
     for item in keep.get("running") or []:
         if isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item) \
                 and WS_RE.match(item[0]) and ID_RE.match(item[1]) and (STATE / "cancel" / item[0] / item[1]).exists():
             cancel.append(item)
-    emit({"cancel": cancel})
+    # A re-probe asked for from the UI: tell the worker once, then clear it.
+    reprobe = STATE / "workers" / f"{worker}.reprobe"
+    want_reprobe = reprobe.exists()
+    if want_reprobe:
+        reprobe.unlink(missing_ok=True)
+    emit({"cancel": cancel, "reprobe": want_reprobe})
 
 
 def cmd_artifact(worker: str, ws: str, jid: str, name: str):
@@ -702,7 +709,21 @@ def cmd_remove_worker(name: str):
     (STATE / "workers" / f"{name}.json").unlink(missing_ok=True)
     (STATE / "workers" / f"{name}.seal.json").unlink(missing_ok=True)
     (STATE / "workers" / f"{name}.jumpcert").unlink(missing_ok=True)
+    (STATE / "workers" / f"{name}.reprobe").unlink(missing_ok=True)
     bump()
+    emit({"ok": True})
+
+
+def cmd_reprobe(name: str):
+    """Ask a worker to probe its image's Xcode version again: drop a flag the
+    next heartbeat relays (and clears). Only meaningful for a worker running a
+    version new enough to auto-probe."""
+    if not WORKER_RE.match(name):
+        die("bad worker name")
+    if not (STATE / "workers" / f"{name}.json").exists():
+        die("no such worker")
+    (STATE / "workers").mkdir(parents=True, exist_ok=True)
+    (STATE / "workers" / f"{name}.reprobe").write_text("1")
     emit({"ok": True})
 
 
@@ -763,6 +784,7 @@ UI_CMDS = {"status": (0, lambda: emit(status())), "watch": (0, cmd_watch), "log"
            "cancel": (2, lambda ws, j: flag("cancel", ws, j)), "abandon": (2, lambda ws, j: flag("abandon", ws, j)),
            "workers": (0, lambda: emit({"workers": workers_state()})), "worker-keys": (0, cmd_worker_keys),
            "add-worker": (1, cmd_add_worker), "remove-worker": (1, cmd_remove_worker),
+           "reprobe": (1, cmd_reprobe),
            "seal": (2, cmd_seal_put), "jump-cert": (1, cmd_jump_cert_put),
            "ui-key-replace": (0, cmd_ui_key_replace), "version": (0, lambda: emit({"version": file_version()}))}
 WORKER_CMDS = {"next": (0, cmd_next), "progress": (2, cmd_progress), "heartbeat": (0, cmd_heartbeat),

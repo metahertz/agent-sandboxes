@@ -6,11 +6,11 @@
 #       [--name mac-mini] [--image ghcr.io/cirruslabs/macos-sequoia-xcode:latest] [--xcode 16.2] [--max-vms 1] \
 #       [--known-hosts <base64>] [--jump aio-buildjump@vps.example.com [--jump-port 22]] [--new-key]
 #
-# --xcode: the Xcode version this worker's image offers, e.g. 16.2 (it isn't
-#   probed — the Xcode is inside the VM image). A workspace can then ask
-#   apple_build to run its job on this version; the build host routes it only
-#   to a worker that declares it. Leave it out and the worker takes jobs that
-#   name no version.
+# --xcode: pin the Xcode version this worker reports, e.g. 16.2 (an override).
+#   Leave it out and the worker auto-probes its image once (boots it, reads
+#   xcodebuild -version, caches it), so you normally don't need this. A
+#   workspace can then ask apple_build to run its job on a version; the build
+#   host routes it only to a worker that offers it.
 #
 # --known-hosts: the hosts' keys (known_hosts lines, base64), as the web UI
 #   fills in: the Mac then never trusts a key on first contact.

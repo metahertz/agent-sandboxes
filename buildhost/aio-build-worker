@@ -58,10 +58,11 @@ DEFAULTS = {
     "pinned": False,                    # known_hosts holds the hosts' keys from the installer: no trust on first use
     "key": "~/.aio-build/worker_key", "known_hosts": "~/.aio-build/known_hosts",
     "image": "ghcr.io/cirruslabs/macos-sequoia-xcode:latest",
-    "xcode": "",                        # the Xcode version this image offers, e.g. "16.2": declared, not probed
-                                        # (the Xcode is inside the VM image). Reported to the build host, which
-                                        # routes a job that asks for this version only to a worker that declares
-                                        # it. "" means the worker takes jobs that name no version.
+    "xcode": "",                        # the Xcode version this image offers, e.g. "16.2". Leave it "" and the
+                                        # worker auto-probes the image (boots it once, reads xcodebuild -version,
+                                        # caches it); set it to override and skip that boot. Reported to the build
+                                        # host, which routes a job asking for this version only to a worker that
+                                        # offers it. Unknown (blank, not yet probed) -> only jobs that name none.
     "max_vms": 1,                       # Apple's licence: at most 2 macOS VMs per Mac
     "tart": "tart",
     "run_args": ["--no-graphics"],      # e.g. "--net-softnet" to keep the VM off your LAN
@@ -101,6 +102,34 @@ OPTIONAL_RULES = {
     "xcode": re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$"),  # routing only; nothing is built from it
 }
 SEAL_KEY = Path("~/.aio-build/seal.pem").expanduser()
+
+# Auto-probing the image's Xcode version: boot the VM image once, read
+# `xcodebuild -version`, cache it here keyed by image so a restart doesn't
+# re-boot. Re-probe when the cache is older than this (catches a moving tag
+# such as :latest). A config "xcode" overrides this and skips the boot.
+PROBE_CACHE = Path("~/.aio-build/probe.json").expanduser()
+PROBE_TTL = 7 * 86400
+XCODE_LINE_RE = re.compile(r"^Xcode\s+(\S.{0,38})\s*$", re.M)
+
+
+def read_probe_cache() -> dict:
+    try:
+        c = json.loads(PROBE_CACHE.read_text())
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_probe_cache(image: str, xcode: str):
+    cache = read_probe_cache()
+    cache[image] = {"xcode": xcode, "at": time.time()}
+    try:
+        PROBE_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = PROBE_CACHE.with_name(PROBE_CACHE.name + ".tmp")
+        tmp.write_text(json.dumps(cache))
+        tmp.replace(PROBE_CACHE)
+    except OSError as e:
+        log(f"couldn't save the probe cache: {e}")
 
 # Screenshot plans (run and screenshots jobs), checked the same way by
 # the UI, aio-buildd and the worker, which builds simctl commands from them
@@ -204,6 +233,17 @@ class Worker:
                       "xcode": str(cfg.get("xcode", "")).strip(),
                       "max_vms": cfg["max_vms"], "tart": self.out([cfg["tart"], "--version"]),
                       "macos": self.out(["sw_vers", "-productVersion"])}
+        # A config "xcode" is a hard override: trust it, never boot to probe.
+        # Otherwise fill the version from the cache if fresh, else probe once.
+        self.xcode_from_config = bool(self.facts["xcode"])
+        self.probing = False
+        self.need_probe = False
+        if not self.xcode_from_config:
+            ent = read_probe_cache().get(cfg["image"]) or {}
+            if ent.get("xcode") and time.time() - ent.get("at", 0) < PROBE_TTL:
+                self.facts["xcode"] = ent["xcode"]
+            else:
+                self.need_probe = True
 
     # ------------------------------------------------------------ plumbing
     @staticmethod
@@ -338,13 +378,20 @@ class Worker:
             try:
                 with self.lock:
                     running = [list(k) for k in self.running]
-                reply = json.loads(self.ssh("heartbeat", input=json.dumps({**self.facts, "running": running}).encode())
-                                   or b"{}")
+                    probing = self.probing
+                reply = json.loads(self.ssh("heartbeat", input=json.dumps(
+                    {**self.facts, "running": running, "probing": probing}).encode()) or b"{}")
                 for ws, jid in reply.get("cancel", []):
                     ev = self.running.get((ws, jid))
                     if ev and not ev.is_set():
                         log(f"{ws}/{jid}: cancel requested")
                         ev.set()
+                if reply.get("reprobe"):
+                    if self.xcode_from_config:
+                        log("re-probe requested, but xcode is set in the config: ignoring")
+                    else:
+                        log("re-probe requested")
+                        self.need_probe = True
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
                 log(f"heartbeat failed: {e}")
             time.sleep(20)
@@ -369,7 +416,7 @@ class Worker:
         log(f"worker {self.name}: {self.user_host}, image {self.cfg['image']}, up to {self.cfg['max_vms']} VM(s)")
         while True:
             with self.lock:
-                free = len(self.running) < int(self.cfg["max_vms"])
+                free = len(self.running) + (1 if self.probing else 0) < int(self.cfg["max_vms"])
             job = None
             if free:
                 try:
@@ -386,10 +433,57 @@ class Worker:
                     t.join()
                     return
                 continue
+            # No job to run: if a probe is due and a VM slot is free, take one
+            # (jobs always win — probing only happens when the queue is empty).
+            if free and self.need_probe and not once:
+                with self.lock:
+                    self.probing = True
+                self.need_probe = False
+                threading.Thread(target=self.run_probe, daemon=True).start()
+                continue
             if once and not self.running:
                 log("no job queued")
                 return
             time.sleep(float(self.cfg["poll_seconds"]))
+
+    # ------------------------------------------------------------ probe the image
+    def run_probe(self):
+        """Boot the image, read its Xcode version, cache it and report it in the
+        heartbeat. Best effort: a failure just leaves the version unknown and is
+        tried again next time a probe is due. Runs in its own VM slot."""
+        try:
+            xcode = self.probe_image()
+            if xcode:
+                self.facts["xcode"] = xcode
+                save_probe_cache(self.cfg["image"], xcode)
+                log(f"probe: image {self.cfg['image']} offers Xcode {xcode}")
+            else:
+                log("probe: couldn't read an Xcode version from the image")
+        except (JobError, RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
+            log(f"probe failed: {e}")
+        finally:
+            with self.lock:
+                self.probing = False
+
+    def probe_image(self) -> str:
+        """The Xcode version in cfg['image'] (e.g. '16.2'), by booting a throwaway
+        clone and running xcodebuild -version. '' if it can't be read."""
+        vm = f"aio-probe-{os.getpid()}-{int(time.time())}".lower()
+        vm_proc = None
+        try:
+            log(f"probing image {self.cfg['image']} for its Xcode version")
+            self.tart("clone", self.cfg["image"], vm, timeout=1800)
+            vm_proc = subprocess.Popen([self.cfg["tart"], "run", vm, *self.cfg["run_args"]],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.wait_boot(vm, vm_proc, threading.Event())
+            out = self.tart("exec", vm, "/bin/bash", "-lc", "xcodebuild -version", timeout=180).stdout
+            m = XCODE_LINE_RE.search(out or "")
+            return m.group(1).strip() if m else ""
+        finally:
+            if vm_proc:
+                self.tart("stop", vm, check=False, timeout=120)
+                vm_proc.wait(60) if vm_proc.poll() is None else None
+            self.tart("delete", vm, check=False, timeout=120)
 
     # ------------------------------------------------------------ one job
     def run_job(self, job: dict, cancel: threading.Event):
