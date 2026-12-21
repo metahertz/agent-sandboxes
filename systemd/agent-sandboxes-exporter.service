@@ -4,6 +4,10 @@
 [Unit]
 Description=Agent Sandboxes metrics / log exporter
 Documentation=file://%h/agent-sandboxes/README.md
+# Never give up restarting: a transient startup/import failure must not leave the
+# exporter dead for weeks (the default 5-starts-in-10s limit lands it in a
+# permanent "failed" state). The collect loop already survives per-scrape errors.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -11,7 +15,7 @@ Type=simple
 ExecStart=/usr/bin/sg docker -c "exec /usr/bin/python3 -I %h/agent-sandboxes/ui/exporter.py"
 Environment=PYTHONUNBUFFERED=1
 Environment=XDG_RUNTIME_DIR=%t
-Restart=on-failure
+Restart=always
 RestartSec=5
 Nice=10
 

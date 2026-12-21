@@ -152,9 +152,19 @@ if [[ -f $exporter ]]; then
     install -m 644 systemd/agent-sandboxes-exporter.service "$exporter"
     systemctl --user daemon-reload
   fi
-  if changed ui/ systemd/agent-sandboxes-exporter.service && systemctl --user is-active -q agent-sandboxes-exporter; then
-    say "Restarting the metrics exporter"
-    systemctl --user restart agent-sandboxes-exporter
+  # Keep the exporter running: revive it if it's enabled but down (a crash that
+  # hit the restart limit, or a reboot the user manager missed). The old
+  # "restart only if already active" check left a stopped exporter stale forever,
+  # because the one time a restart matters is exactly when it isn't running.
+  if systemctl --user is-enabled -q agent-sandboxes-exporter 2>/dev/null; then
+    if ! systemctl --user is-active -q agent-sandboxes-exporter; then
+      say "Starting the metrics exporter (it was not running)"
+      systemctl --user reset-failed agent-sandboxes-exporter 2>/dev/null || true
+      systemctl --user restart agent-sandboxes-exporter
+    elif changed ui/ systemd/agent-sandboxes-exporter.service; then
+      say "Restarting the metrics exporter"
+      systemctl --user restart agent-sandboxes-exporter
+    fi
   fi
 fi
 
