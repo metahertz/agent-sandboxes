@@ -54,10 +54,13 @@ class Metrics:
         self.lines: list[str] = []
         self.seen: set[str] = set()
 
-    def add(self, name: str, kind: str, help_: str, value, **labels):
+    # name/typ/help_/value are positional-only so a metric can carry any label
+    # name without colliding with these params (e.g. the aio_workspace_info
+    # "kind" label, which otherwise clashed with the metric-type argument).
+    def add(self, name: str, typ: str, help_: str, value, /, **labels):
         if name not in self.seen:
             self.seen.add(name)
-            self.lines += [f"# HELP {name} {help_}", f"# TYPE {name} {kind}"]
+            self.lines += [f"# HELP {name} {help_}", f"# TYPE {name} {typ}"]
         lab = ",".join(f'{k}="{esc(v)}"' for k, v in labels.items())
         self.lines.append(f"{name}{{{lab}}} {value}" if lab else f"{name} {value}")
 
