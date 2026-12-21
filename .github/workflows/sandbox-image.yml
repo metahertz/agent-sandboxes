@@ -26,9 +26,10 @@ on:
     paths: *image_paths
   workflow_dispatch: {}           # manual runs (always builds, ignores paths)
 
-# GITHUB_TOKEN scopes: read the repo, write packages (GHCR).
+# GITHUB_TOKEN scopes: read the repo, write packages (GHCR), and create a
+# GitHub Release on v* tags.
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 env:
@@ -41,6 +42,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Full history + tags so the Release step can diff against the previous
+          # tag and build commit-log notes.
+          fetch-depth: 0
 
       # buildx (docker-container driver) so `bin/build-sandbox`'s
       # `docker buildx build --provenance=mode=max --load` works.
@@ -121,4 +126,38 @@ jobs:
           if [[ -n "$extra" ]]; then
             docker tag "$primary" "$extra"
             docker push "$extra"
+          fi
+
+      # On a v* tag, publish a GitHub Release so the in-UI image-update panel can
+      # show a written release body. The panel falls back to the git commit log
+      # when no Release exists, so these notes mirror that: the commits touching
+      # the image since the previous tag.
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          prev="$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)"
+          range="${tag}"
+          heading="Initial release."
+          if [[ -n "$prev" ]]; then
+            range="${prev}..${tag}"
+            heading="Changes since ${prev}:"
+          fi
+          {
+            echo "Sandbox image \`${IMAGE}:${{ steps.tags.outputs.version }}\`"
+            echo
+            echo "${heading}"
+            echo
+            git log --no-merges --pretty='- %s (%h)' "${range}" \
+              -- sandbox sandbox.lock bin compose.workspace.yaml | head -100
+          } > "${RUNNER_TEMP}/relnotes.md"
+          # Idempotent: update the body if the release already exists (e.g. re-run).
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --notes-file "${RUNNER_TEMP}/relnotes.md"
+          else
+            gh release create "$tag" --verify-tag --title "$tag" \
+              --notes-file "${RUNNER_TEMP}/relnotes.md"
           fi
