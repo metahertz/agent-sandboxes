@@ -114,6 +114,7 @@
           <span class="pill" id="d-model" hidden></span>
           <span class="pill" id="d-gateway" hidden></span>
           <span class="pill warn" id="d-pending" hidden title="Access settings changed since the agent started">restart <span class="agent-name">Claude</span> to apply access changes</span>
+          <span class="pill warn" id="d-update" hidden title="A newer sandbox image has been pulled; restart this workspace's container to run it">new image: restart to apply</span>
         </div>
       </header>
 
@@ -1063,6 +1064,37 @@
           <p class="hint">Switching it off stops every Hermes workspace (Hermes, its gateway, its container or VM, its share links) and keeps it, as archiving does: its files, its Hermes home and its access settings stay, and it comes back when this is on again. Claude Code workspaces, Google grants and chat tokens aren't affected.</p>
           <p class="hint" id="feat-hermes-ws"></p>
           <p class="form-msg" id="feat-msg" role="status"></p>
+        </section>
+        <section class="card" id="img-update-card">
+          <div class="card-head"><h2>Sandbox image updates</h2><span class="pill" id="iu-state">…</span></div>
+          <p class="hint">Check GHCR for newer sandbox-image releases (<code>vX.Y.Z</code> tags), and either update with one click or pin every workspace to a specific digest. After an update, running workspaces show <b>“new image: restart to apply”</b> until their container is restarted; new or restarted workspaces use the new image straight away.</p>
+          <div class="iu-modes" role="radiogroup" aria-label="Update mode">
+            <label class="check"><input type="radio" name="iu-mode" value="off"> <span><strong>Off</strong> <span class="muted">— don’t check for updates</span></span></label>
+            <label class="check"><input type="radio" name="iu-mode" value="auto"> <span><strong>Auto-update</strong> <span class="muted">— track the latest release and offer a one-click pull</span></span></label>
+            <label class="check"><input type="radio" name="iu-mode" value="pinned"> <span><strong>Pinned</strong> <span class="muted">— hold every workspace at one <code>sha256</code> digest</span></span></label>
+          </div>
+          <div id="iu-auto" hidden>
+            <p class="hint" id="iu-summary"></p>
+            <div id="iu-available" hidden>
+              <p><b>Update available:</b> <span id="iu-latest"></span></p>
+              <details id="iu-notes-wrap"><summary>Release notes <span class="muted" id="iu-notes-src"></span></summary><pre id="iu-notes" class="snippet"></pre></details>
+            </div>
+            <div class="row">
+              <button class="btn ghost" type="button" id="iu-check">Check now</button>
+              <button class="btn" type="button" id="iu-pull" hidden>Pull now</button>
+              <span class="muted" id="iu-checked"></span>
+            </div>
+          </div>
+          <div id="iu-pinned" hidden>
+            <label>Digest to pin
+              <input type="text" id="iu-pin" placeholder="sha256:…" spellcheck="false" autocapitalize="off"></label>
+            <div class="row">
+              <button class="btn" type="button" id="iu-apply-pin">Apply pin &amp; pull</button>
+            </div>
+            <p class="hint">The local image tag is held at this digest; update checks are paused. Find a digest in the <code>vX.Y.Z</code> release on GHCR, or the <code>sha-&lt;gitsha&gt;</code> tag for a build.</p>
+          </div>
+          <pre id="iu-pull-log" class="snippet" hidden></pre>
+          <p class="form-msg" id="iu-msg" role="status"></p>
         </section>
       </div>
       <form id="sr-form" class="settings-form" autocomplete="off">

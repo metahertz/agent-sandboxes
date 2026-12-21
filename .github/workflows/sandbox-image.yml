@@ -67,21 +67,28 @@ jobs:
           echo "sha_tag=${sha_tag}" >> "$GITHUB_OUTPUT"
           echo "primary=${primary}" >> "$GITHUB_OUTPUT"
 
-          # Extra tags to push alongside the immutable sha- tag.
+          # Extra tags to push alongside the immutable sha- tag, and the version
+          # label stamped into the image (the web UI's image-update panel reads it).
           extra=""
+          version="dev-${GITHUB_SHA::12}"
           if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
             extra="${IMAGE}:dev"
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             # Release: strip the leading "v" -> semver image tag (e.g. v1.2.3 -> 1.2.3).
-            extra="${IMAGE}:${GITHUB_REF_NAME#v}"
+            version="${GITHUB_REF_NAME#v}"
+            extra="${IMAGE}:${version}"
           fi
           echo "extra=${extra}" >> "$GITHUB_OUTPUT"
-          echo "primary=${primary} extra=${extra}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "primary=${primary} extra=${extra} version=${version}"
 
       # Build exactly like local: bin/build-sandbox reads sandbox.lock and passes
       # every pinned --build-arg to `docker buildx build ... --load`. --no-sbom so
       # the SBOM + grype gate runs as its own clearly-separated step below.
       - name: Build sandbox image (pinned, loaded locally)
+        env:
+          IMAGE_REVISION: ${{ github.sha }}
+          IMAGE_VERSION: ${{ steps.tags.outputs.version }}
         run: bin/build-sandbox --tag "${{ steps.tags.outputs.primary }}" --no-sbom
 
       # SBOM (syft SPDX + CycloneDX) + grype gate, reusing the canonical script.

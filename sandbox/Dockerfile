@@ -131,6 +131,15 @@ ARG CODE_SERVER_VERSION
 # landing unlinked - the "exists but not writable by this repo" trap.
 LABEL org.opencontainers.image.source=https://github.com/metahertz/agent-sandboxes
 
+# The git revision and release version this image was built from, so the web UI
+# can show what changed between a deployed build and a newer one (Settings ->
+# Sandbox image updates). Set by bin/build-sandbox and CI; empty for an ad-hoc
+# local build (release notes then degrade to the GitHub release body only).
+ARG IMAGE_REVISION=
+ARG IMAGE_VERSION=
+LABEL org.opencontainers.image.revision=$IMAGE_REVISION \
+      org.opencontainers.image.version=$IMAGE_VERSION
+
 # Desktop + terminal stack for the UI's browser/VS Code/shell tabs. Signed
 # archive only, same trust path as the base packages. novnc's full client is
 # vnc.html; the project requests /vnc/index.html, so alias it.

@@ -32,9 +32,20 @@ done
 source <(grep -E '^(BASE_IMAGE|CHROME_PUPPETEER_IMAGE|CODE_SERVER_IMAGE|CODE_SERVER_VERSION|NODE_URL_amd64|NODE_SHA256_amd64|CHROME_SHA256_amd64|CHROME_FOR_TESTING_VERSION)=' sandbox.lock)
 : "${BASE_IMAGE:?BASE_IMAGE missing from sandbox.lock}"
 
+# Stamp the image with its git revision/version (the web UI's image-update panel
+# reads these OCI labels to diff builds). CI sets these in the environment; for a
+# local build, derive them from git (v-stripped, to match the GHCR release tags).
+# Empty if neither is available (release notes then fall back to the GitHub body).
+IMAGE_REVISION="${IMAGE_REVISION:-$(git rev-parse HEAD 2>/dev/null || true)}"
+IMAGE_VERSION="${IMAGE_VERSION:-$(git describe --tags --exact-match 2>/dev/null \
+    || { s="$(git rev-parse --short HEAD 2>/dev/null)"; [[ -n $s ]] && echo "dev-$s"; } || true)}"
+IMAGE_VERSION="${IMAGE_VERSION#v}"
+
 echo "== building $TAG (target=$TARGET) from $BASE_IMAGE ==" >&2
 docker buildx build \
     --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
+    --build-arg "IMAGE_REVISION=${IMAGE_REVISION}" \
+    --build-arg "IMAGE_VERSION=${IMAGE_VERSION}" \
     --build-arg "CHROME_PUPPETEER_IMAGE=${CHROME_PUPPETEER_IMAGE}" \
     --build-arg "CODE_SERVER_IMAGE=${CODE_SERVER_IMAGE}" \
     --build-arg "CODE_SERVER_VERSION=${CODE_SERVER_VERSION}" \

@@ -886,13 +886,21 @@ async def tmux_panes() -> tuple[dict, dict, dict]:
 
 async def status_all() -> list[dict]:
     # docker, tmux and systemctl at once: the slowest, not their sum
-    (_, ps, _), (claude, seen, _), vms, gateways = await asyncio.gather(
+    (_, ps, _), (claude, seen, _), vms, gateways, local_img = await asyncio.gather(
         run("docker", "ps", "-a", "--filter", "name=^aio-", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}"),
-        tmux_panes(), vm_states(), gateway_states())
+        tmux_panes(), vm_states(), gateway_states(), docker_image_id(aio_image()))
     states = {}
     for line in ps.splitlines():
         n, state, detail = (line.split("\t") + ["", ""])[:3]
         states[n] = (state, detail)
+    # which image id each sandbox container is on: older than the local tag ->
+    # it's running a stale image and needs a restart to pick the new one up
+    img_ids: dict[str, str] = {}
+    if local_img and states:
+        _, insp, _ = await run("docker", "inspect", "--format", "{{.Name}}\t{{.Image}}", *states)
+        for line in insp.splitlines():
+            nm, _, iid = line.partition("\t")
+            img_ids[nm.lstrip("/")] = iid
     guests = shares.connected_by_workspace()
     vm_ok = not vm_problems()  # host can run microVMs: gates the promote affordance (computed once)
     waiting: dict[str, int] = {}
@@ -914,6 +922,8 @@ async def status_all() -> list[dict]:
                     "archived": int(ws.get("WS_ARCHIVED") or 0) or None, "hermesOff": hermes_off(ws),
                     "browser": not vm or pol["vm_browser"],
                     "container": state, "containerDetail": detail,
+                    "updateAvailable": (not vm) and bool(local_img)
+                                       and img_ids.get(container(n), local_img) != local_img,
                     "claude": claude.get(n, "stopped"),
                     "term": seen.get(n), "tags": pol["tags"], "guests": guests.get(n, []),
                     # a VM's: GET .../gateway (it takes an ssh round trip)
@@ -4122,6 +4132,8 @@ async def settings_api(req: Request, parts: list[str], w):
         return await sharing_api(req, parts[1:], w)
     if parts == ["features"] and m in ("GET", "PUT"):
         return await features_api(req, w)
+    if parts[:1] == ["image-update"] and m in ("GET", "PUT", "POST"):
+        return await image_update_api(req, parts[1:], w)
     if parts[:1] == ["backup"]:
         return await backup_api(req, parts[1:], w)
     if parts == ["monitoring", "password"] and m == "GET":
@@ -5836,6 +5848,262 @@ def aio_image() -> str:
     """The AIO Sandbox image compose.workspace.yaml pins."""
     m = re.search(r"^\s*image:\s*(\S+)", COMPOSE_FILE.read_text(), re.M)
     return m[1] if m else ""
+
+
+# ---------------------------------------------------------------- sandbox image updates (GHCR)
+# The local tag (aio_image(), agent-sandboxes/sandbox:dev) is a retag of a GHCR
+# pull. This panel checks GHCR for a newer *tagged release* (vX.Y.Z), shows its
+# release notes, and either offers a one-click pull (auto mode) or lets the
+# operator pin the local tag to a specific sha256 digest. Running workspaces on
+# an older image id than the current local tag get a "restart to apply" badge
+# (that comparison is local, so it needs no network and is always accurate).
+IMAGE_UPDATE_CONF = SECRETS / "image-update.json"   # mode/pin + the last check (0600)
+IMAGE_UPDATE_DEFAULT = {"mode": "off", "pin": None}
+IMAGE_CHECK_TTL = 3600
+RELEASE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")   # GHCR release tags are v-stripped (CI: ${ref#v})
+MANIFEST_ACCEPT = ", ".join((
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json"))
+image_pull_task: "asyncio.Task | None" = None
+
+
+def image_source() -> tuple[str, str, str]:
+    """(registry host, repo path, moving tag) for the sandbox image on GHCR,
+    from the '# Pull source:' comment in compose.workspace.yaml."""
+    default = ("ghcr.io", "metahertz/agent-sandboxes/sandbox", "dev")
+    m = re.search(r"^\s*#\s*Pull source:\s*(\S+)", COMPOSE_FILE.read_text(), re.M)
+    if not m:
+        return default
+    ref = m[1].split("@", 1)[0]
+    host, _, rest = ref.partition("/")
+    if "." not in host or not rest:
+        return default
+    repo, _, tag = rest.rpartition(":")
+    return (host, repo, tag) if repo else (host, rest, "dev")
+
+
+def github_slug(repo: str) -> str:
+    """GitHub owner/repo for the GHCR repo (…/sandbox lives under the repo)."""
+    parts = repo.split("/")
+    return "/".join(parts[:2]) if len(parts) >= 2 else repo
+
+
+def load_image_cfg() -> dict:
+    try:
+        saved = json.loads(IMAGE_UPDATE_CONF.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    cfg = {**IMAGE_UPDATE_DEFAULT, **saved}
+    if cfg.get("mode") not in ("off", "auto", "pinned"):
+        cfg["mode"] = "off"
+    return cfg
+
+
+def save_image_cfg(cfg: dict):
+    private_write(IMAGE_UPDATE_CONF, json.dumps(cfg, indent=2))
+
+
+async def docker_image_id(ref: str) -> str:
+    rc, out, _ = await run("docker", "image", "inspect", "--format", "{{.Id}}", ref)
+    return out.strip() if rc == 0 else ""
+
+
+async def local_image_meta() -> dict:
+    """Id, GHCR digest and OCI labels of the locally deployed sandbox tag."""
+    blank = {"id": "", "digest": "", "revision": "", "version": ""}
+    rc, out, _ = await run("docker", "image", "inspect", "--format", "{{json .}}", aio_image())
+    if rc != 0:
+        return blank
+    try:
+        info = json.loads(out)
+    except ValueError:
+        return blank
+    info = info[0] if isinstance(info, list) and info else info
+    digest = next((rd.split("@", 1)[1] for rd in (info.get("RepoDigests") or []) if "@" in rd), "")
+    labels = (info.get("Config") or {}).get("Labels") or {}
+    return {"id": info.get("Id", ""), "digest": digest,
+            "revision": labels.get("org.opencontainers.image.revision", ""),
+            "version": labels.get("org.opencontainers.image.version", "")}
+
+
+def _http(url: str, headers: dict | None = None, timeout: float = 20) -> tuple[int, dict, bytes]:
+    """A GET that bypasses any proxy (the host reaches GHCR/GitHub directly),
+    like probe(). Returns (status, headers, body); raises on a transport error."""
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={"User-Agent": "agent-sandboxes", **(headers or {})})
+    with opener.open(req, timeout=timeout) as r:
+        return r.status, dict(r.headers), r.read()
+
+
+def ghcr_latest_release(host: str, repo: str) -> dict:
+    """The newest vX.Y.Z tag for the repo, with the (index) digest it resolves
+    to and its OCI labels. Runs in a thread. Raises on failure / no releases."""
+    _, _, body = _http(f"https://{host}/token?service={host}&scope=repository:{repo}:pull")
+    tok = json.loads(body)
+    token = tok.get("token") or tok.get("access_token") or ""
+    auth = {"Authorization": f"Bearer {token}"} if token else {}
+    _, _, body = _http(f"https://{host}/v2/{repo}/tags/list", auth)
+    tags = json.loads(body).get("tags") or []
+    rels = sorted((t for t in tags if RELEASE_RE.match(t)),
+                  key=lambda t: tuple(int(x) for x in RELEASE_RE.match(t).groups()))
+    if not rels:
+        raise RuntimeError("no vX.Y.Z release tags on GHCR yet")
+    version = rels[-1]
+    digest, labels = ghcr_manifest_labels(host, repo, version, auth)
+    return {"version": version, "digest": digest,
+            "revision": labels.get("org.opencontainers.image.revision", "")}
+
+
+def ghcr_manifest_labels(host: str, repo: str, ref: str, auth: dict) -> tuple[str, dict]:
+    """(digest the tag resolves to, OCI config labels), picking linux/amd64 out
+    of a manifest index. Reads only the small config blob, not the image."""
+    def manifest(r: str) -> tuple[str, dict]:
+        _, headers, body = _http(f"https://{host}/v2/{repo}/manifests/{r}", {"Accept": MANIFEST_ACCEPT, **auth})
+        return headers.get("Docker-Content-Digest", ""), json.loads(body)
+
+    top_digest, man = manifest(ref)
+    if man.get("manifests"):
+        child = next((m for m in man["manifests"]
+                      if (m.get("platform") or {}).get("architecture") == "amd64"
+                      and (m.get("platform") or {}).get("os") == "linux"), None)
+        if not child:
+            raise RuntimeError("no linux/amd64 image in the manifest index")
+        _, man = manifest(child["digest"])
+    labels = {}
+    if cfg_digest := (man.get("config") or {}).get("digest", ""):
+        _, _, blob = _http(f"https://{host}/v2/{repo}/blobs/{cfg_digest}", auth)
+        labels = (json.loads(blob).get("config") or {}).get("Labels") or {}
+    return top_digest, labels
+
+
+def github_release_body(slug: str, version: str) -> str | None:
+    # image tags are v-stripped (1.2.3); the git/release tag usually keeps the v
+    for tag in (f"v{version}", version):
+        try:
+            _, _, body = _http(f"https://api.github.com/repos/{slug}/releases/tags/{tag}",
+                               {"Accept": "application/vnd.github+json"})
+            if note := (json.loads(body).get("body") or "").strip():
+                return note
+        except Exception:
+            continue
+    return None
+
+
+async def git_log_notes(from_rev: str, to_rev: str) -> str:
+    if not from_rev or not to_rev or from_rev == to_rev:
+        return ""
+    rc, out, _ = await run("git", "-C", str(ROOT), "log", "--oneline", "--no-merges",
+                           f"{from_rev}..{to_rev}", "--", "sandbox", "bin", "compose.workspace.yaml", timeout=30)
+    return out.strip() if rc == 0 else ""
+
+
+async def image_check(force: bool = False) -> dict:
+    """Refresh the GHCR check into the config file (cached for IMAGE_CHECK_TTL)."""
+    cfg = load_image_cfg()
+    now = time.time()
+    prev = cfg.get("check") or {}
+    if not force and not prev.get("error") and prev.get("checkedAt", 0) > now - IMAGE_CHECK_TTL:
+        return cfg
+    local = await local_image_meta()
+    host, repo, _tag = image_source()
+    res = {"checkedAt": now, "error": None, "available": False,
+           "deployed": {"digest": local["digest"], "revision": local["revision"], "version": local["version"]}}
+    try:
+        latest = await asyncio.to_thread(ghcr_latest_release, host, repo)
+        res["latest"] = latest
+        res["available"] = bool(latest["digest"]) and latest["digest"] != local["digest"]
+        if res["available"]:
+            slug = github_slug(repo)
+            body = await asyncio.to_thread(github_release_body, slug, latest["version"])
+            commits = "" if body else await git_log_notes(local["revision"], latest["revision"])
+            res["notes"] = {"source": "release" if body else ("commits" if commits else "none"),
+                            "text": body or commits or ""}
+    except Exception as e:
+        res["error"] = f"{type(e).__name__}: {getattr(e, 'reason', e)}"
+    cfg["check"] = res
+    save_image_cfg(cfg)
+    return cfg
+
+
+async def run_image_pull(ref: str, retag: str):
+    cfg = load_image_cfg()
+    cfg["pull"] = {"state": "running", "ref": ref, "startedAt": time.time(), "finishedAt": 0, "ok": False, "log": ""}
+    save_image_cfg(cfg)
+    rc, out, err = await run("docker", "pull", ref, timeout=3 * 3600)
+    log = (out + err).strip()[-4000:]
+    if rc == 0:
+        rc, o2, e2 = await run("docker", "tag", ref, retag)
+        if rc != 0:
+            log = (log + "\n" + (o2 + e2)).strip()[-4000:]
+    cfg = load_image_cfg()
+    cfg["pull"] = {**cfg.get("pull", {}), "state": "done" if rc == 0 else "failed",
+                   "finishedAt": time.time(), "ok": rc == 0, "log": log}
+    save_image_cfg(cfg)
+    status_changed()      # the local tag's id may have moved: refresh the restart badges
+    print(f"image pull ref={ref} result={'ok' if rc == 0 else 'failed'}", flush=True)
+
+
+def start_image_pull(ref: str, retag: str) -> bool:
+    global image_pull_task
+    if image_pull_task and not image_pull_task.done():
+        return False
+    image_pull_task = asyncio.create_task(run_image_pull(ref, retag))
+    return True
+
+
+def image_update_state() -> dict:
+    cfg = load_image_cfg()
+    host, repo, tag = image_source()
+    return {"mode": cfg["mode"], "pin": cfg.get("pin"), "image": aio_image(),
+            "source": f"{host}/{repo}", "tag": tag, "check": cfg.get("check"), "pull": cfg.get("pull"),
+            "running": bool(image_pull_task and not image_pull_task.done())}
+
+
+async def image_update_api(req: Request, parts: list[str], w):
+    m = req.method
+    if parts == [] and m == "GET":
+        return await send_json(w, image_update_state())
+    if parts == [] and m == "PUT":
+        try:
+            body = json.loads(req.body or b"{}")
+        except json.JSONDecodeError:
+            return await send_json(w, {"error": "bad JSON"}, 400)
+        cfg = load_image_cfg()
+        mode = body.get("mode", cfg["mode"])
+        if mode not in ("off", "auto", "pinned"):
+            return await send_json(w, {"error": "mode: off, auto or pinned"}, 400)
+        cfg["mode"] = mode
+        if "pin" in body:
+            pin = (body.get("pin") or "").strip() or None
+            if pin and not re.fullmatch(r"sha256:[0-9a-f]{64}", pin):
+                return await send_json(w, {"error": "pin: a sha256:<64 hex digits> digest"}, 400)
+            cfg["pin"] = pin
+        save_image_cfg(cfg)
+        return await send_json(w, image_update_state())
+    if parts == ["check"] and m == "POST":
+        await image_check(force=True)
+        return await send_json(w, image_update_state())
+    if parts == ["pull"] and m == "GET":
+        return await send_json(w, image_update_state())
+    if parts == ["pull"] and m == "POST":
+        cfg = load_image_cfg()
+        host, repo, _tag = image_source()
+        if cfg["mode"] == "pinned":
+            if not cfg.get("pin"):
+                return await send_json(w, {"error": "Set a sha256 digest to pin first"}, 400)
+            ref = f"{host}/{repo}@{cfg['pin']}"
+        else:
+            latest = (cfg.get("check") or {}).get("latest") or {}
+            if not latest.get("version"):
+                return await send_json(w, {"error": "Check for an update first"}, 400)
+            ref = f"{host}/{repo}:{latest['version']}"
+        if not start_image_pull(ref, aio_image()):
+            return await send_json(w, {"error": "A pull is already running"}, 409)
+        return await send_json(w, image_update_state())
+    await respond(w, 404, "Not found\n")
 
 
 def vm_browser_compose_text(ws: dict[str, str], pol: dict) -> str:

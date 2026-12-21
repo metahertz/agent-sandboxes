@@ -346,6 +346,7 @@ function wsRow(w, act) {
     title: `${w.kind === "microvm" ? "VM" : "Container"}: ${w.container}` });
   const dl = el("span", { className: `dot ${CLAUDE_TONE[w.claude] || "none"}`, title: `${agentName(w)}: ${w.claude}` });
   dots.append(dc, dl);
+  if (w.updateAvailable) dots.append(el("span", { className: "dot warn", title: "New sandbox image: restart to apply" }));
   dots.hidden = !!(w.archived || w.hermesOff);
   b.append(dots);
   const sub = w.dir.replace(/^\/home\/[^/]+/, "~") + (w.kind === "microvm" ? " · microVM" : "")
@@ -593,6 +594,7 @@ function renderDetail() {
   $("#d-port").textContent = w.port;
   $("#d-runtime").textContent = vm ? "VM" : "Container";
   setPill($("#d-container"), vm ? "VM" : "container", w.container, CONTAINER_TONE[w.container]);
+  $("#d-update").hidden = !w.updateAvailable;
   // a microVM without the browser container: no sandbox views, no container files
   const views = !vm || w.browser;
   for (const tab of VM_HIDDEN_TABS) $(`.tabs [data-tab="${tab}"]`).hidden = !views;
@@ -3151,6 +3153,7 @@ async function loadSettings() {
   loadAuth();
   loadKeyAudit();
   loadFeatures();
+  loadImageUpdate();
   loadBuildHost();
   try {
     const st = await api("GET", "settings/monitoring");
@@ -4069,6 +4072,101 @@ $("#feat-hermes").addEventListener("change", async (ev) => {
     featMsg(e.message, true);
   }
   box.disabled = false;
+});
+
+// ------------------------------------------------------------------ sandbox image updates (GHCR)
+
+let imageState = null;
+let iuPullTimer = null;
+function iuMsg(text, isErr = false) { const e = $("#iu-msg"); e.textContent = text; e.classList.toggle("err", isErr); }
+const shortId = (d) => (d || "").replace(/^sha256:/, "").slice(0, 12);
+
+function renderImageUpdate(s) {
+  imageState = s;
+  for (const r of $$('input[name="iu-mode"]')) r.checked = r.value === s.mode;
+  $("#iu-auto").hidden = s.mode !== "auto";
+  $("#iu-pinned").hidden = s.mode !== "pinned";
+  const c = s.check || {}, st = $("#iu-state");
+  if (s.running) setPill(st, "image", "pulling…", "warn");
+  else if (s.mode === "pinned") setPill(st, "image", s.pin ? `pinned ${shortId(s.pin)}` : "pin not set", s.pin ? "ok" : "warn");
+  else if (s.mode === "off") setPill(st, "image", "not checking", "");
+  else if (c.error) setPill(st, "image", "check failed", "bad");
+  else if (c.available) setPill(st, "image", "update available", "warn");
+  else if (c.checkedAt) setPill(st, "image", "up to date", "ok");
+  else setPill(st, "image", "not checked", "");
+
+  if (s.mode === "auto") {
+    const dep = c.deployed || {};
+    $("#iu-summary").textContent = `Deployed: ${dep.version || shortId(dep.revision) || shortId(dep.digest) || "unknown build"}.`
+      + ` Source: ${s.source}.` + (c.error ? ` Check failed: ${c.error}` : "");
+    $("#iu-available").hidden = !c.available;
+    if (c.available) {
+      $("#iu-latest").textContent = (c.latest?.version || "") + (c.latest?.digest ? ` · ${shortId(c.latest.digest)}` : "");
+      const notes = c.notes || {};
+      $("#iu-notes").textContent = notes.text || "No notes.";
+      $("#iu-notes-src").textContent = notes.source === "release" ? "(GitHub release)"
+        : notes.source === "commits" ? "(commits since your build)" : "";
+    }
+    $("#iu-pull").hidden = !c.available;
+    $("#iu-checked").textContent = c.checkedAt ? `Checked ${new Date(c.checkedAt * 1000).toLocaleString()}.` : "";
+  }
+  if (s.mode === "pinned" && document.activeElement !== $("#iu-pin")) $("#iu-pin").value = s.pin || "";
+
+  const p = s.pull || {};
+  const showLog = s.running || (p.state && p.state !== "idle");
+  $("#iu-pull-log").hidden = !showLog;
+  if (showLog) $("#iu-pull-log").textContent = (p.ref ? `${p.state || "running"}: ${p.ref}\n` : "") + (p.log || (s.running ? "pulling…" : ""));
+  if (s.running && !iuPullTimer) iuPullTimer = setInterval(refreshImageUpdate, 2000);
+  if (!s.running && iuPullTimer) { clearInterval(iuPullTimer); iuPullTimer = null; refresh(); }
+}
+
+async function refreshImageUpdate() {
+  try { renderImageUpdate(await api("GET", "settings/image-update")); } catch { /* transient */ }
+}
+
+async function loadImageUpdate() {
+  try {
+    const s = await api("GET", "settings/image-update");
+    renderImageUpdate(s);
+    if (s.mode === "auto" && !s.check?.checkedAt && !s.running) iuCheck();   // first look: check once
+  } catch { /* an older server: leave the card as-is */ }
+}
+
+async function iuCheck() {
+  const b = $("#iu-check"); b.disabled = true; iuMsg("Checking GHCR…");
+  try { renderImageUpdate(await api("POST", "settings/image-update/check")); iuMsg(""); }
+  catch (e) { iuMsg(e.message, true); }
+  b.disabled = false;
+}
+
+$$('input[name="iu-mode"]').forEach((r) => r.addEventListener("change", async (ev) => {
+  iuMsg("Saving…");
+  try {
+    renderImageUpdate(await api("PUT", "settings/image-update", { mode: ev.currentTarget.value }));
+    iuMsg("");
+    if (ev.currentTarget.value === "auto") loadImageUpdate();
+  } catch (e) { iuMsg(e.message, true); }
+}));
+
+$("#iu-check").addEventListener("click", iuCheck);
+
+$("#iu-pull").addEventListener("click", async () => {
+  if (!confirm("Pull the new sandbox image now? It's a large download (~13 GB). Running workspaces keep running on the old image until you restart them.")) return;
+  iuMsg("Starting the pull…");
+  try { renderImageUpdate(await api("POST", "settings/image-update/pull")); iuMsg(""); }
+  catch (e) { iuMsg(e.message, true); }
+});
+
+$("#iu-apply-pin").addEventListener("click", async () => {
+  const pin = $("#iu-pin").value.trim();
+  if (!/^sha256:[0-9a-f]{64}$/.test(pin)) { iuMsg("Enter a sha256:<64 hex digits> digest.", true); return; }
+  if (!confirm("Pin every workspace to this digest and pull it now? (~13 GB)")) return;
+  iuMsg("Saving the pin and starting the pull…");
+  try {
+    await api("PUT", "settings/image-update", { mode: "pinned", pin });
+    renderImageUpdate(await api("POST", "settings/image-update/pull"));
+    iuMsg("");
+  } catch (e) { iuMsg(e.message, true); }
 });
 
 // ------------------------------------------------------------------ boot (keep last: it uses everything above)
