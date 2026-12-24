@@ -595,6 +595,11 @@ function renderDetail() {
   $("#d-runtime").textContent = vm ? "VM" : "Container";
   setPill($("#d-container"), vm ? "VM" : "container", w.container, CONTAINER_TONE[w.container]);
   $("#d-update").hidden = !w.updateAvailable;
+  $("#d-update").title = vm
+    ? "A newer sandbox image is available; Reload image (or restart the VM) to run it"
+    : "A newer sandbox image has been pulled; restart this workspace's container to run it";
+  $("#d-reload-img").hidden = !(vm && w.updateAvailable && w.container === "running");
+  $("#d-reload-img").disabled = vmReloading.has(w.name);
   // a microVM without the browser container: no sandbox views, no container files
   const views = !vm || w.browser;
   for (const tab of VM_HIDDEN_TABS) $(`.tabs [data-tab="${tab}"]`).hidden = !views;
@@ -746,6 +751,37 @@ const ACT_LABEL = {
   "gateway/start": "Starting the gateway (in a VM, the first start installs Hermes: minutes)…",
   "gateway/stop": "Stopping the gateway…",
 };
+
+// microVM workspaces whose sandbox image is being reloaded (bin/microvm load-image)
+const vmReloading = new Set();
+async function pollVmReload(name) {
+  let st = null;
+  try { st = (await api("GET", wsPath(name, "/reload-image"))).reload; } catch (e) { /* keep polling */ }
+  if (st && st.running) { setTimeout(() => pollVmReload(name), 2000); return; }
+  vmReloading.delete(name);
+  if (current()?.name === name) {
+    if (st && st.ok) msg(`${name}: sandbox image reloaded and the browser container restarted.`);
+    else msg(`${name}: image reload failed${st && st.log ? " — " + st.log.split("\n").filter(Boolean).slice(-1)[0] : ""}.`, true);
+  }
+  await refresh();
+}
+$("#d-reload-img").addEventListener("click", async () => {
+  const w = current();
+  if (!w || vmReloading.has(w.name)) return;
+  if (!confirm(`Copy the current sandbox image into ${w.name} and restart its browser container? This copies several GB into the VM and can take a few minutes.`)) return;
+  vmReloading.add(w.name);
+  $("#d-reload-img").disabled = true;
+  msg(`Reloading ${w.name}'s sandbox image (copying into the VM: this can take minutes)…`);
+  try {
+    await api("POST", wsPath(w.name, "/reload-image"));
+  } catch (e) {
+    vmReloading.delete(w.name);
+    msg(e.message, true);
+    renderDetail();
+    return;
+  }
+  pollVmReload(w.name);
+});
 
 // microVM workspaces' gateway states, fetched on demand
 const gatewayState = {};

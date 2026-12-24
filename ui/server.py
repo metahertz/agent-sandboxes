@@ -835,6 +835,16 @@ async def vm_api(ws: dict[str, str], action: list[str], m: str, w):
         except OSError:
             log = "(the VM hasn't started yet)"
         return await send_json(w, {"log": re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", log)})
+    if action == ["reload-image"] and m == "GET":
+        return await send_json(w, {"reload": vm_reload_state(name)})
+    if action == ["reload-image"] and m == "POST":
+        if (await vm_states()).get(name) != "active":
+            return await send_json(w, {"error": "Start the microVM first"}, 409)
+        t = vm_reload_tasks.get(name)
+        if t and not t.done():
+            return await send_json(w, {"error": "A reload is already running"}, 409)
+        vm_reload_tasks[name] = asyncio.create_task(run_vm_reload(name))
+        return await send_json(w, {"ok": True, "reload": vm_reload_state(name)})
     if action in (["files"], ["download"], ["sandbox-link"]) and not vm_browser(ws):
         return await send_json(w, {"error": "This microVM has no browser container (Access tab)"}, 404)
     return None
@@ -922,8 +932,9 @@ async def status_all() -> list[dict]:
                     "archived": int(ws.get("WS_ARCHIVED") or 0) or None, "hermesOff": hermes_off(ws),
                     "browser": not vm or pol["vm_browser"],
                     "container": state, "containerDetail": detail,
-                    "updateAvailable": (not vm) and bool(local_img)
-                                       and img_ids.get(container(n), local_img) != local_img,
+                    "updateAvailable": (vm_update_available(n, state == "running", local_img) if vm
+                                        else bool(local_img)
+                                        and img_ids.get(container(n), local_img) != local_img),
                     "claude": claude.get(n, "stopped"),
                     "term": seen.get(n), "tags": pol["tags"], "guests": guests.get(n, []),
                     # a VM's: GET .../gateway (it takes an ssh round trip)
@@ -6276,6 +6287,69 @@ def vm_container_state(name: str, unit_state: str | None) -> str:
     if unit_state == "deactivating":
         return "exited"
     return "exited" if (vm_dir(name) / "rootfs.img").is_file() else "absent"
+
+
+# A microVM runs the sandbox image inside the guest (bin/microvm load-image
+# copies it in), so the host can't see it with `docker ps`. Probe the running
+# guest's image id over vsock ssh, cached, to drive the same "restart to apply"
+# staleness badge as containers. The probe is an ssh round trip, so it is
+# refreshed lazily (VM_IMAGE_TTL) and never blocks status_all.
+VM_IMAGE_TTL = 300
+vm_image_ids: dict[str, dict] = {}            # name -> {"id": str|None, "at": monotonic}
+vm_probing: set[str] = set()                  # names with a probe in flight
+_vm_probe_tasks: set = set()                  # strong refs so tasks aren't GC'd
+vm_reload_tasks: "dict[str, asyncio.Task]" = {}
+vm_reload_log: dict[str, dict] = {}
+
+
+async def probe_vm_image(name: str):
+    """Cache the running guest's aio-browser image id (sha256:...), or None."""
+    iid = None
+    try:
+        rc, out, _ = await run(str(MICROVM), "ssh", name, "-o", "ConnectTimeout=5", "--",
+                               "docker", "inspect", "aio-browser", "--format", "{{.Image}}", timeout=25)
+        if rc == 0 and out.strip().startswith("sha256:"):
+            iid = out.strip()
+    except Exception:
+        pass
+    finally:
+        vm_image_ids[name] = {"id": iid, "at": time.monotonic()}
+        vm_probing.discard(name)
+
+
+def vm_update_available(name: str, running: bool, local_img: str) -> bool:
+    """Cached staleness for a microVM: True when the guest's sandbox image id
+    differs from the host's local tag. Lazily (re)probes when the cache is
+    missing or stale; returns the last known answer meanwhile (never blocks)."""
+    if not (running and local_img):
+        vm_image_ids.pop(name, None)
+        return False
+    ent = vm_image_ids.get(name)
+    if (ent is None or time.monotonic() - ent["at"] > VM_IMAGE_TTL) and name not in vm_probing:
+        vm_probing.add(name)
+        t = asyncio.create_task(probe_vm_image(name))
+        _vm_probe_tasks.add(t)
+        t.add_done_callback(_vm_probe_tasks.discard)
+    return bool(ent and ent["id"] and ent["id"] != local_img)
+
+
+async def run_vm_reload(name: str):
+    started = time.time()
+    vm_reload_log[name] = {"state": "running", "startedAt": started, "finishedAt": 0, "ok": False, "log": ""}
+    rc, out, err = await run(str(MICROVM), "load-image", name, timeout=3 * 3600)
+    log = (out + err).strip()[-4000:]
+    vm_reload_log[name] = {"state": "done" if rc == 0 else "failed", "startedAt": started,
+                           "finishedAt": time.time(), "ok": rc == 0, "log": log}
+    vm_image_ids.pop(name, None)      # the guest image id has moved: re-probe
+    status_changed()
+    print(f"vm reload {name} result={'ok' if rc == 0 else 'failed'}", flush=True)
+
+
+def vm_reload_state(name: str) -> dict:
+    t = vm_reload_tasks.get(name)
+    st = dict(vm_reload_log.get(name) or {})
+    st["running"] = bool(t and not t.done())
+    return st
 
 
 async def apply_vm_policy(ws: dict[str, str], old: dict, pol: dict) -> list[str]:
