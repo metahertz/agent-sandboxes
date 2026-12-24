@@ -67,11 +67,18 @@ load-image)
     "$ROOT/bin/microvm" ssh "$name" -o ConnectTimeout=3 -- true 2>/dev/null && break
     sleep 2
   done
-  if "$ROOT/bin/microvm" ssh "$name" -- docker image inspect "$VM_BROWSER_IMAGE" >/dev/null 2>&1; then
-    echo "$name: $VM_BROWSER_IMAGE is already in the VM"
+  # Compare the guest's copy BY IMAGE ID, not just by tag presence: docker
+  # save|load preserves the id, so equal ids mean the guest already runs this
+  # exact build. Checking only that the tag existed left VMs frozen on their
+  # first-loaded image across every restart, even after the host pulled a
+  # newer :dev.
+  docker image inspect "$VM_BROWSER_IMAGE" >/dev/null 2>&1 || docker pull "$VM_BROWSER_IMAGE"
+  host_id=$(docker image inspect "$VM_BROWSER_IMAGE" --format '{{.Id}}' 2>/dev/null || true)
+  guest_id=$("$ROOT/bin/microvm" ssh "$name" -- docker image inspect "$VM_BROWSER_IMAGE" --format '{{.Id}}' 2>/dev/null || true)
+  if [[ -n "$host_id" && "$guest_id" == "$host_id" ]]; then
+    echo "$name: $VM_BROWSER_IMAGE is already current in the VM"
     exit 0
   fi
-  docker image inspect "$VM_BROWSER_IMAGE" >/dev/null 2>&1 || docker pull "$VM_BROWSER_IMAGE"
   echo "$name: copying $VM_BROWSER_IMAGE into the VM"
   docker save "$VM_BROWSER_IMAGE" | "$ROOT/bin/microvm" ssh "$name" -- docker load
   "$ROOT/bin/microvm" ssh "$name" -- sudo systemctl restart aio-browser.service
