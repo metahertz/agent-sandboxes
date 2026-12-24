@@ -68,6 +68,7 @@ from common import (CONTAINER_PROXY_PORT, CONTAINER_PROXY_SECRETS, DEFAULT_POLIC
 import auth  # noqa: E402
 import gbroker  # noqa: E402
 import builds  # noqa: E402
+import mailbox  # noqa: E402
 import applesign  # noqa: E402
 import relay  # noqa: E402
 import keypolicy  # noqa: E402
@@ -605,6 +606,8 @@ async def api(req: Request, w):
         return await google_api(req, parts[1:], w)
     if parts and parts[0] == "builds":
         return await builds_api(req, parts[1:], w)
+    if parts and parts[0] == "mailbox":
+        return await mailbox_api(req, parts[1:], w)
     if parts and parts[0] == "shares":
         return await shares_api(req, parts[1:], w)
     if parts and parts[0] == "approvals":
@@ -645,6 +648,7 @@ async def api(req: Request, w):
         remove_access(lambda scope, _: scope == name)
         shares.revoke_workspace(name)
         builds.remove_workspace(name)
+        mailbox.remove_workspace(name)
         await gateway_stop(ws)
         for p in (policy_path(name), profile_path(name), aux_profile_path(name), gateway_profile_path(name),
                   container_override_path(name),
@@ -808,6 +812,7 @@ async def vm_api(ws: dict[str, str], action: list[str], m: str, w):
         remove_access(lambda scope, _: scope == name)
         shares.revoke_workspace(name)
         builds.remove_workspace(name)
+        mailbox.remove_workspace(name)
         for p in (policy_path(name), profile_path(name), aux_profile_path(name), gateway_profile_path(name),
                   container_profile_path(name), *(CONTAINER_PROXY_SECRETS / f"{name}{x}" for x in ("", ".ca.crt", ".ca.key"))):
             p.unlink(missing_ok=True)
@@ -936,6 +941,7 @@ async def status_all() -> list[dict]:
                                         else bool(local_img)
                                         and img_ids.get(container(n), local_img) != local_img),
                     "claude": claude.get(n, "stopped"),
+                    "mailboxUnread": mailbox.unread_count(n),
                     "term": seen.get(n), "tags": pol["tags"], "guests": guests.get(n, []),
                     # a VM's: GET .../gateway (it takes an ssh round trip)
                     "gateway": (None if ws_agent(ws) != "hermes" else "unknown" if vm
@@ -1009,6 +1015,70 @@ def sync_builds_mcp(d: str, on: bool):
         return
     mcp.write_text(json.dumps(cfg, indent=2) + "\n")
     os.chown(mcp, -1, USER_GID)
+
+
+MAILBOX_MCP_ENTRY = {"type": "http", "url": "${AIO_MAILBOX_BASE_URL}/mcp",
+                     "headers": {"X-AIO-Mailbox": "${AIO_MAILBOX_KEY}"}}
+
+
+def sync_mailbox_mcp(d: str, on: bool):
+    """The aio-mailbox server in the project's .mcp.json, while the workspace is
+    in at least one operator-granted pair."""
+    mcp = Path(d) / ".mcp.json"
+    if mcp.is_symlink():
+        return
+    try:
+        cfg = json.loads(mcp.read_text()) if mcp.exists() else {}
+    except (OSError, ValueError):
+        return
+    servers = cfg.setdefault("mcpServers", {})
+    if on and servers.get(mailbox.MCP_NAME) != MAILBOX_MCP_ENTRY:
+        servers[mailbox.MCP_NAME] = MAILBOX_MCP_ENTRY
+    elif not on and servers.get(mailbox.MCP_NAME) == MAILBOX_MCP_ENTRY:
+        del servers[mailbox.MCP_NAME]
+    else:
+        return
+    mcp.write_text(json.dumps(cfg, indent=2) + "\n")
+    os.chown(mcp, -1, USER_GID)
+
+
+async def mailbox_api(req: "Request", parts: list[str], w):
+    """Operator side of the inter-workspace mailbox: connect workspace pairs and
+    approve/reject the messages agents queue. The agents themselves reach the
+    mailbox only through the aio-mailbox MCP server (ui/mailbox.py)."""
+    m = req.method
+    if parts == [] and m == "GET":
+        return await send_json(w, {"pairs": mailbox.load_pairs(), "pending": mailbox.list_pending(),
+                                   "workspaces": sorted(n for ws in all_ws() if (n := ws.get("WS_NAME")))})
+    if parts == ["pairs"] and m in ("POST", "DELETE"):
+        try:
+            body = json.loads(req.body or b"{}")
+        except json.JSONDecodeError:
+            return await send_json(w, {"error": "bad JSON"}, 400)
+        frm, to = str(body.get("from", "")), str(body.get("to", ""))
+        names = {ws.get("WS_NAME") for ws in all_ws()}
+        if m == "POST" and not (frm in names and to in names):
+            return await send_json(w, {"error": "both from and to must be existing workspaces"}, 400)
+        try:
+            changed = mailbox.add_pair(frm, to) if m == "POST" else mailbox.remove_pair(frm, to)
+        except ValueError as e:
+            return await send_json(w, {"error": str(e)}, 400)
+        if changed:
+            # Make each end's .mcp.json match its participation. The nono route is
+            # rendered at the next Claude start, so a new pairing is picked up then.
+            for name in {frm, to}:
+                ws = load_ws(name)
+                if ws:
+                    sync_mailbox_mcp(ws["WS_DIR"], mailbox.participates(name))
+            status_changed()
+        return await send_json(w, {"ok": True, "pairs": mailbox.load_pairs()})
+    if len(parts) == 3 and parts[0] == "pending" and parts[2] in ("approve", "reject") and m == "POST":
+        ok = (mailbox.approve(parts[1]) is not None) if parts[2] == "approve" else mailbox.reject(parts[1])
+        if not ok:
+            return await send_json(w, {"error": "no such pending message"}, 404)
+        status_changed()
+        return await send_json(w, {"ok": True, "pending": mailbox.list_pending()})
+    return await send_json(w, {"error": "not found"}, 404)
 
 
 def ensure_mcp_json(d: str) -> list[str]:
@@ -2500,6 +2570,12 @@ def render_profile(ws: dict[str, str], pol: dict) -> dict:
                                "credential_key": f"file://{builds.ensure_mcp_key(name)}",
                                "inject_header": "X-AIO-Build", "credential_format": "{}",
                                "env_var": "AIO_BUILD_KEY"}
+    if mailbox.participates(name):
+        # The aio-mailbox MCP server: the bridge (/~mailbox) knows the workspace by this key
+        creds[mailbox.ROUTE] = {"upstream": f"http://{HTTP_BRIDGE[0]}:{HTTP_BRIDGE[1]}/~mailbox",
+                                "credential_key": f"file://{mailbox.ensure_mcp_key(name)}",
+                                "inject_header": "X-AIO-Mailbox", "credential_format": "{}",
+                                "env_var": "AIO_MAILBOX_KEY"}
     cm, claude_env = pol["claude_model"], {}
     if claude_model_on(ws, pol):
         if ep := claude_endpoint(token_meta(cm["endpoint"])) if cm["endpoint"] else None:
@@ -2712,6 +2788,7 @@ async def prepare(name: str, aux: bool = False, gateway: bool = False) -> dict:
         write_hermes_files(ws, pol)       # a VM's: bin/claude-in copies it in
     elif not aux:
         sync_builds_mcp(ws["WS_DIR"], pol["builds"])
+        sync_mailbox_mcp(ws["WS_DIR"], mailbox.participates(ws["WS_NAME"]))
     trust = write_proxy_trust(ws, pol)
     prompt = ""
     if not aux:
@@ -5838,6 +5915,8 @@ def vm_proxy_env_text(ws: dict[str, str], pol: dict) -> str:
             env[base_url_var(tid)] = f"http://{relay}/pool_{tid.replace('-', '_')}"
     if pol["builds"]:
         env.update({"AIO_BUILD_KEY": pw, "AIO_BUILD_BASE_URL": f"http://{relay}/{builds.ROUTE}"})
+    if mailbox.participates(ws["WS_NAME"]):
+        env.update({"AIO_MAILBOX_KEY": pw, "AIO_MAILBOX_BASE_URL": f"http://{relay}/{mailbox.ROUTE}"})
     return "".join(f"{k}={v}\n" for k, v in env.items())
 
 
@@ -6242,6 +6321,7 @@ def vm_prepare(name: str) -> None:
     write_if_changed(cfg / "proxy.env", vm_proxy_env_text(ws, pol))
     if ws_agent(ws) == "claude":
         sync_builds_mcp(ws["WS_DIR"], pol["builds"])
+        sync_mailbox_mcp(ws["WS_DIR"], mailbox.participates(ws["WS_NAME"]))
     write_if_changed(cfg / "ca.crt", pem)
     browser = cfg / "browser-compose.yaml", cfg / "browser.env", cfg / "chromium-ca-policy.json"
     if pol["vm_browser"] and ws_agent(ws) == "claude":
@@ -6497,6 +6577,11 @@ async def main():
     except OSError as e:          # the UI runs on without the agents' build tools
         print(f"Apple builds: no MCP socket at {builds.MCP_SOCK}: {e}", flush=True)
         mcp_server = None
+    try:
+        mailbox_server = await mailbox.serve_mcp(load_ws, mailbox.participates)
+    except OSError as e:          # the UI runs on without the inter-workspace mailbox
+        print(f"Mailbox: no MCP socket at {mailbox.MCP_SOCK}: {e}", flush=True)
+        mailbox_server = None
     await reopen_share_listener()
     await relay.tunnel.apply()
     await apply_build_relay()
@@ -6505,7 +6590,8 @@ async def main():
     for addr in BIND:
         print(f"Agent Sandboxes UI on {SCHEME}://{addr}:{LISTEN_PORT}/", flush=True)
     await asyncio.gather(renew_daily(), backup_scheduler(), builds.renew_jump_certs_daily(), key_migration(), proxyd_startup(), shares.expiry_watch(), chat_watch(),
-                         *(s.serve_forever() for s in servers + ([mcp_server] if mcp_server else [])))
+                         *(s.serve_forever() for s in servers + ([mcp_server] if mcp_server else [])
+                           + ([mailbox_server] if mailbox_server else [])))
 
 
 def cli_prepare(name: str, aux: bool = False, gateway: bool = False):

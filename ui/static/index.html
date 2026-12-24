@@ -115,6 +115,7 @@
           <span class="pill" id="d-gateway" hidden></span>
           <span class="pill warn" id="d-pending" hidden title="Access settings changed since the agent started">restart <span class="agent-name">Claude</span> to apply access changes</span>
           <span class="pill warn" id="d-update" hidden title="A newer sandbox image has been pulled; restart this workspace's container to run it">new image: restart to apply</span>
+          <span class="pill" id="d-mailbox" hidden title="Unread notes from other workspaces (the agent reads them with the aio-mailbox inbox tool)"></span>
         </div>
       </header>
 
@@ -1096,6 +1097,20 @@
           </div>
           <pre id="iu-pull-log" class="snippet" hidden></pre>
           <p class="form-msg" id="iu-msg" role="status"></p>
+        </section>
+        <section class="card" id="mailbox-card">
+          <div class="card-head"><h2>Workspace mailbox</h2><span class="pill" id="mb-state">…</span></div>
+          <p class="hint">Let one workspace send short notes to another — e.g. a project workspace briefing a blog-writer. An agent can only send where <b>you</b> connect it below, and every message waits here for your approval before the recipient can read it. Recipients pull messages with the <code>aio-mailbox</code> tools (they never auto-arrive); a newly connected workspace picks the tools up at its next Claude start.</p>
+          <div class="two">
+            <label><span>From <span class="muted">(sender)</span></span><select id="mb-from"></select></label>
+            <label><span>To <span class="muted">(recipient)</span></span><select id="mb-to"></select></label>
+          </div>
+          <div class="row"><button class="btn" type="button" id="mb-connect">Connect</button></div>
+          <ul class="mb-list" id="mb-pairs"></ul>
+          <h3>Pending messages</h3>
+          <p class="hint" id="mb-pending-empty">No messages waiting for approval.</p>
+          <ul class="mb-list" id="mb-pending"></ul>
+          <p class="form-msg" id="mb-msg" role="status"></p>
         </section>
       </div>
       <form id="sr-form" class="settings-form" autocomplete="off">

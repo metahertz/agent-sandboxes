@@ -347,6 +347,7 @@ function wsRow(w, act) {
   const dl = el("span", { className: `dot ${CLAUDE_TONE[w.claude] || "none"}`, title: `${agentName(w)}: ${w.claude}` });
   dots.append(dc, dl);
   if (w.updateAvailable) dots.append(el("span", { className: "dot warn", title: "New sandbox image: restart to apply" }));
+  if (w.mailboxUnread) dots.append(el("span", { className: "dot ok", title: `${w.mailboxUnread} unread message(s) from other workspaces` }));
   dots.hidden = !!(w.archived || w.hermesOff);
   b.append(dots);
   const sub = w.dir.replace(/^\/home\/[^/]+/, "~") + (w.kind === "microvm" ? " · microVM" : "")
@@ -600,6 +601,8 @@ function renderDetail() {
     : "A newer sandbox image has been pulled; restart this workspace's container to run it";
   $("#d-reload-img").hidden = !(vm && w.updateAvailable && w.container === "running");
   $("#d-reload-img").disabled = vmReloading.has(w.name);
+  $("#d-mailbox").hidden = !w.mailboxUnread;
+  $("#d-mailbox").textContent = w.mailboxUnread ? `${w.mailboxUnread} unread` : "";
   // a microVM without the browser container: no sandbox views, no container files
   const views = !vm || w.browser;
   for (const tab of VM_HIDDEN_TABS) $(`.tabs [data-tab="${tab}"]`).hidden = !views;
@@ -3190,6 +3193,7 @@ async function loadSettings() {
   loadKeyAudit();
   loadFeatures();
   loadImageUpdate();
+  loadMailbox();
   loadBuildHost();
   try {
     const st = await api("GET", "settings/monitoring");
@@ -4203,6 +4207,70 @@ $("#iu-apply-pin").addEventListener("click", async () => {
     renderImageUpdate(await api("POST", "settings/image-update/pull"));
     iuMsg("");
   } catch (e) { iuMsg(e.message, true); }
+});
+
+// ------------------------------------------------------------------ workspace mailbox (operator side)
+
+function mbMsg(text, isErr = false) {
+  const n = $("#mb-msg"); n.textContent = text; n.classList.toggle("err", isErr);
+}
+
+function fillWsSelect(sel, names) {
+  const cur = sel.value;
+  sel.replaceChildren(...names.map((n) => el("option", { value: n, textContent: n })));
+  if (names.includes(cur)) sel.value = cur;
+}
+
+function renderMailbox(s) {
+  const pending = s.pending || [], pairs = s.pairs || [];
+  $("#mb-state").textContent = pending.length ? `${pending.length} to approve`
+    : pairs.length ? `${pairs.length} connection(s)` : "no connections";
+  $("#mb-state").className = "pill" + (pending.length ? " warn" : "");
+  fillWsSelect($("#mb-from"), s.workspaces || []);
+  fillWsSelect($("#mb-to"), s.workspaces || []);
+  const list = $("#mb-pairs"); list.replaceChildren();
+  for (const p of pairs) {
+    const btn = el("button", { className: "btn ghost", textContent: "Disconnect", type: "button" });
+    btn.addEventListener("click", () => mbPair("DELETE", p.from, p.to));
+    list.append(el("li", {}, el("span", {}, `${p.from} \u2192 ${p.to}`), btn));
+  }
+  $("#mb-pending-empty").hidden = pending.length > 0;
+  const pend = $("#mb-pending"); pend.replaceChildren();
+  for (const m of pending) {
+    const ok = el("button", { className: "btn", textContent: "Approve", type: "button" });
+    const no = el("button", { className: "btn ghost", textContent: "Reject", type: "button" });
+    ok.addEventListener("click", () => mbDecide(m.id, "approve"));
+    no.addEventListener("click", () => mbDecide(m.id, "reject"));
+    const when = new Date((m.ts || 0) * 1000).toLocaleString();
+    pend.append(el("li", {},
+      el("div", { className: "mb-head" }, `${m.from} \u2192 ${m.to}: `, el("strong", { textContent: m.subject || "(no subject)" }),
+        " ", el("span", { className: "muted", textContent: when })),
+      el("pre", { className: "snippet", textContent: m.preview || "" }),
+      el("div", { className: "row" }, ok, no)));
+  }
+}
+
+async function loadMailbox() {
+  try { renderMailbox(await api("GET", "mailbox")); } catch { /* an older server: leave the card as-is */ }
+}
+
+async function mbPair(method, from, to) {
+  mbMsg(method === "DELETE" ? "Disconnecting\u2026" : "Connecting\u2026");
+  try { await api(method, "mailbox/pairs", { from, to }); mbMsg(""); await loadMailbox(); }
+  catch (e) { mbMsg(e.message, true); }
+}
+
+async function mbDecide(id, action) {
+  mbMsg(action === "approve" ? "Approving\u2026" : "Rejecting\u2026");
+  try { await api("POST", `mailbox/pending/${id}/${action}`); mbMsg(""); await loadMailbox(); }
+  catch (e) { mbMsg(e.message, true); }
+}
+
+$("#mb-connect").addEventListener("click", () => {
+  const from = $("#mb-from").value, to = $("#mb-to").value;
+  if (!from || !to) { mbMsg("Pick two workspaces.", true); return; }
+  if (from === to) { mbMsg("A workspace can't send to itself \u2014 pick two different ones.", true); return; }
+  mbPair("POST", from, to);
 });
 
 // ------------------------------------------------------------------ boot (keep last: it uses everything above)

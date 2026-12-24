@@ -58,6 +58,7 @@ import netpolicy  # noqa: E402
 import keypolicy  # noqa: E402
 import gbroker  # noqa: E402
 import builds  # noqa: E402
+import mailbox  # noqa: E402
 
 BROKER_LOG = NONO_LOGS.parent / "google-broker.log"   # one JSON line per decision (no tokens, no query values)
 BROKER_HOSTS = {"gmail.googleapis.com", "www.googleapis.com"}
@@ -669,6 +670,41 @@ async def bridge_builds(reader, w, m, lines: list[str]):
         up_w.close()
 
 
+async def bridge_mailbox(reader, w, m, lines: list[str]):
+    """/~mailbox: the aio-mailbox MCP server (ui/mailbox.py), for workspaces in an
+    operator-granted pair. nono added the workspace's key; the UI gets the
+    workspace's name instead, on a socket only this service can reach."""
+    headers = {}
+    for line in lines[1:]:
+        k, _, v = line.partition(":")
+        headers[k.strip().lower()] = v.strip()
+    ws = mailbox.workspace_for_key(headers.get("x-aio-mailbox", ""))
+    if ws and not mailbox.participates(ws):
+        ws = ""
+    if not ws:
+        send_json_error(w, 403, "Forbidden", "agent-sandboxes mailbox: this workspace isn't connected to any "
+                                             "other (ask the operator), or the key is wrong")
+        return
+    body = await asyncio.wait_for(read_body(reader, headers, 1 << 20), 60)
+    try:
+        up_r, up_w = await asyncio.open_unix_connection(str(mailbox.MCP_SOCK))
+    except OSError:
+        send_json_error(w, 502, "Bad Gateway", "agent-sandboxes mailbox: the web UI isn't running")
+        return
+    try:
+        keep = [x for x in lines[1:] if x.partition(":")[0].strip().lower() not in
+                HOP_HEADERS | {"x-aio-mailbox", "x-aio-workspace", "content-length", "transfer-encoding"}]
+        up_w.write(("\r\n".join([f"{m[1]} {m[2] or '/'} HTTP/1.1", "Host: mailbox", *keep,
+                                  f"X-AIO-Workspace: {ws}", f"Content-Length: {len(body)}", "Connection: close"])
+                    + "\r\n\r\n").encode("latin-1") + body)
+        await up_w.drain()
+        while data := await asyncio.wait_for(up_r.read(65536), 60):
+            w.write(data)
+            await w.drain()
+    finally:
+        up_w.close()
+
+
 async def bridge_forward(reader, w, method: str, path: str, target, tls: bool, lines: list[str],
                          headers: dict[str, str], drop: frozenset = frozenset()):
     """Send the request on to target (one request, Connection: close), without
@@ -740,6 +776,8 @@ async def handle_bridge(reader, w):
         lines = head[:-4].decode("latin-1").split("\r\n")
         if mb := re.match(r"^([A-Z]+) /~build(/[^ ]*)? HTTP/1\.[01]$", lines[0]):
             return await bridge_builds(reader, w, mb, lines)
+        if mm := re.match(r"^([A-Z]+) /~mailbox(/[^ ]*)? HTTP/1\.[01]$", lines[0]):
+            return await bridge_mailbox(reader, w, mm, lines)
         if ml := re.match(r"^([A-Z]+) /~llm/([a-z0-9][a-z0-9-]{0,39})(/[^ ]*)? HTTP/1\.[01]$", lines[0]):
             return await bridge_llm(reader, w, ml, lines)
         m = re.match(r"^([A-Z]+) /([a-z0-9][a-z0-9-]{0,39})(/[^ ]*)? HTTP/1\.[01]$", lines[0])
