@@ -536,6 +536,17 @@ async def collect(audit: Audit, du: dict[str, int]) -> str:
                   workspace=n)
             m.add("aio_claude_oom_kills_total", "counter", "OOM kills in the Claude scope(s).",
                   u["oom"], workspace=n)
+        # Claude token usage + cost (Claude Code's own cost-state figures, cumulative
+        # over retained transcripts). Gauges, not counters: deleting transcripts can
+        # lower them. Per-model, so spend can be split by model.
+        use = s.get("usage") or {}
+        for model, mu in (use.get("byModel") or {}).items():
+            m.add("aio_claude_cost_usd", "gauge",
+                  "Cumulative Claude cost in USD (Claude Code's own figures).",
+                  mu.get("costUSD", 0), workspace=n, model=model)
+            m.add("aio_claude_usage_tokens", "gauge",
+                  "Cumulative Claude tokens (input + output + cache).",
+                  mu.get("tokens", 0), workspace=n, model=model)
     for key, v in sorted(audit.net.items()):
         ws, decision, cat = key.split("\t")
         m.add("aio_nono_network_events_total", "counter",

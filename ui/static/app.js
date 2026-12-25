@@ -568,6 +568,29 @@ function setPill(el, label, value, tone) {
   el.textContent = `${label}: ${value}`;
 }
 
+function fmtTokens(n) {
+  n = n || 0;
+  if (n >= 1e9) return (n / 1e9).toFixed(1) + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(n);
+}
+
+function renderUsage(el, u, vm) {
+  if (!u || !(u.costUSD > 0 || u.tokens > 0)) { el.hidden = true; return; }
+  el.hidden = false;
+  el.textContent = `usage: $${u.costUSD.toFixed(2)} · ${fmtTokens(u.tokens)} tok`;
+  const models = Object.entries(u.byModel || {})
+    .sort((a, b) => b[1].costUSD - a[1].costUSD)
+    .map(([m, v]) => `  ${m}: $${v.costUSD.toFixed(2)} · ${fmtTokens(v.tokens)} tok`).join("\n");
+  el.title = "Cumulative Claude token usage and cost for this workspace — Claude Code's own figures, "
+    + "across all retained transcripts.\n"
+    + `input ${fmtTokens(u.input)} · output ${fmtTokens(u.output)} · `
+    + `cache read ${fmtTokens(u.cacheRead)} · cache write ${fmtTokens(u.cacheWrite)}`
+    + (models ? `\n\n${models}` : "")
+    + (vm ? "\n\nA VM's usage is read over SSH while it runs; it may lag while the VM is stopped." : "");
+}
+
 function renderDetail() {
   const page = state.view in PAGES;
   renderNav(page);
@@ -603,6 +626,7 @@ function renderDetail() {
   $("#d-reload-img").disabled = vmReloading.has(w.name);
   $("#d-mailbox").hidden = !w.mailboxUnread;
   $("#d-mailbox").textContent = w.mailboxUnread ? `${w.mailboxUnread} unread` : "";
+  renderUsage($("#d-usage"), w.usage, vm);
   // a microVM without the browser container: no sandbox views, no container files
   const views = !vm || w.browser;
   for (const tab of VM_HIDDEN_TABS) $(`.tabs [data-tab="${tab}"]`).hidden = !views;

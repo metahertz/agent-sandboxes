@@ -69,6 +69,7 @@ import auth  # noqa: E402
 import gbroker  # noqa: E402
 import builds  # noqa: E402
 import mailbox  # noqa: E402
+import usage  # noqa: E402
 import applesign  # noqa: E402
 import relay  # noqa: E402
 import keypolicy  # noqa: E402
@@ -941,6 +942,7 @@ async def status_all() -> list[dict]:
                                         else bool(local_img)
                                         and img_ids.get(container(n), local_img) != local_img),
                     "claude": claude.get(n, "stopped"),
+                    "usage": workspace_usage(n, vm, ws.get("WS_DIR", ""), state == "running"),
                     "mailboxUnread": mailbox.unread_count(n),
                     "term": seen.get(n), "tags": pol["tags"], "guests": guests.get(n, []),
                     # a VM's: GET .../gateway (it takes an ssh round trip)
@@ -6430,6 +6432,51 @@ def vm_reload_state(name: str) -> dict:
     st = dict(vm_reload_log.get(name) or {})
     st["running"] = bool(t and not t.done())
     return st
+
+
+# Per-workspace Claude token usage + cost (ui/usage.py). Reading a transcript is
+# ~0.5 s and a VM reading is a vsock-ssh round trip, so it's cached (USAGE_TTL),
+# refreshed lazily in the background, and never blocks status_all. The reading
+# rides along in status_all, so the metrics exporter gets it for free.
+USAGE_TTL = 300
+ws_usage_cache: dict[str, dict] = {}     # name -> {"data": summary, "at": monotonic}
+usage_probing: set[str] = set()
+_usage_tasks: set = set()
+
+
+async def probe_usage(name: str, vm: bool, ws_dir: str) -> None:
+    data = None
+    try:
+        if vm:
+            proc = await asyncio.create_subprocess_exec(
+                str(MICROVM), "ssh", name, "-o", "ConnectTimeout=5", "--", "python3", "-",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL)
+            out, _ = await asyncio.wait_for(proc.communicate(usage.REMOTE.encode()), timeout=40)
+            if proc.returncode == 0 and out.strip():
+                data = usage.summary(json.loads(out.decode("utf-8", "ignore").strip().splitlines()[-1]))
+        else:
+            pdir = str(CLAUDE_HOME / "projects" / claude_project_key(ws_dir))
+            data = usage.summary(await asyncio.to_thread(usage.local_usage, pdir))
+    except Exception:
+        data = None
+    finally:
+        if data is not None:
+            ws_usage_cache[name] = {"data": data, "at": time.monotonic()}
+        usage_probing.discard(name)
+
+
+def workspace_usage(name: str, vm: bool, ws_dir: str, running: bool) -> dict:
+    """Cached token usage + cost. Sandbox transcripts are always local; a VM's are
+    read over ssh only while it's running (last reading is served meanwhile)."""
+    ent = ws_usage_cache.get(name)
+    can_probe = running if vm else True
+    if can_probe and (ent is None or time.monotonic() - ent["at"] > USAGE_TTL) and name not in usage_probing:
+        usage_probing.add(name)
+        t = asyncio.create_task(probe_usage(name, vm, ws_dir))
+        _usage_tasks.add(t)
+        t.add_done_callback(_usage_tasks.discard)
+    return ent["data"] if ent else usage.summary(usage.blank())
 
 
 async def apply_vm_policy(ws: dict[str, str], old: dict, pol: dict) -> list[str]:
