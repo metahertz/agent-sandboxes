@@ -132,6 +132,9 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 .tabs button:hover { color: var(--fg); }
 .tabs button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); font-weight: 560; }
 .tabs button:focus-visible { outline: 2px solid var(--accent); }
+.tabs .tab-sep { flex: 1 1 auto; }   /* pushes the "configure" tabs (Access, Share) to the right */
+.tabs .tab-config { padding-left: 16px; }
+.tabs .tab-config + .tab-config { padding-left: 14px; }
 
 .panel { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .panel-bar { display: flex; gap: 8px; align-items: center; padding: 10px 20px; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
@@ -194,6 +197,8 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
   .term, .frame { min-height: 60vh; }
   .tabs { overflow-x: auto; scrollbar-width: none; padding: 4px 8px 0; }
   .tabs button { flex: none; white-space: nowrap; padding: 8px 10px; }
+  .tabs .tab-sep { flex: 0 0 14px; }
+  .tabs .tab-config { padding-left: 10px; }
   .group.end { margin-left: 0; }
 }
 
