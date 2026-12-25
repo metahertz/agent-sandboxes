@@ -9,12 +9,13 @@ const IMPORT_HASH = "#~import";
 const HOST_HASH = "#~host";
 const WORKERS_HASH = "#~workers";
 const GUIDE_HASH = "#~hermes-setup";
-const VIEW_OF_HASH = { [POOL_HASH]: "pool", [SETTINGS_HASH]: "settings", [IMPORT_HASH]: "import", [HOST_HASH]: "host", [WORKERS_HASH]: "workers",
+const OVERVIEW_HASH = "#~overview";
+const VIEW_OF_HASH = { [OVERVIEW_HASH]: "fleet", [POOL_HASH]: "pool", [SETTINGS_HASH]: "settings", [IMPORT_HASH]: "import", [HOST_HASH]: "host", [WORKERS_HASH]: "workers",
   [GUIDE_HASH]: "guide" };
-const PAGES = { pool: "#pool", import: "#import", host: "#host", workers: "#workers", settings: "#settings", guide: "#guide" };   // view -> section
+const PAGES = { fleet: "#fleet", pool: "#pool", import: "#import", host: "#host", workers: "#workers", settings: "#settings", guide: "#guide" };   // view -> section
 const state = {
   workspaces: [],
-  view: VIEW_OF_HASH[location.hash] || "ws",
+  view: VIEW_OF_HASH[location.hash] || (location.hash ? "ws" : "fleet"),   // no hash -> fleet overview is the landing
   selected: VIEW_OF_HASH[location.hash] ? null : decodeURIComponent(location.hash.slice(1)) || null,
   tab: "claude",
   filesPath: {},          // per-workspace current folder in the Files tab
@@ -187,6 +188,7 @@ async function refresh() {
   noteSeen();
   renderList();
   renderDetail();
+  if (state.view === "fleet") renderFleet();
   updateApprovals();
 }
 
@@ -746,7 +748,7 @@ function select(name) {
   if (state.tab === "builds") loadBuilds(true);
 }
 
-const PAGE_LOAD = { pool: () => loadPool(), import: () => loadImport(), host: () => loadHost(), workers: () => loadBuildHost(),
+const PAGE_LOAD = { fleet: () => loadFleet(), pool: () => loadPool(), import: () => loadImport(), host: () => loadHost(), workers: () => loadBuildHost(),
   settings: () => loadSettings(), guide: () => loadGuide() };
 
 function showPage(view) {
@@ -4296,6 +4298,144 @@ $("#mb-connect").addEventListener("click", () => {
   if (from === to) { mbMsg("A workspace can't send to itself \u2014 pick two different ones.", true); return; }
   mbPair("POST", from, to);
 });
+
+// ------------------------------------------------------------------ fleet overview (the Overview landing)
+
+let fleetStats = null;
+let fleetStatsTimer = null;
+
+function fmtBytes(n) {
+  n = n || 0;
+  if (n >= 1 << 30) return (n / (1 << 30)).toFixed(n >= 10 * (1 << 30) ? 0 : 1) + " G";
+  if (n >= 1 << 20) return (n / (1 << 20)).toFixed(0) + " M";
+  return (n / 1024).toFixed(0) + " K";
+}
+
+function fleetTile(label, big, sub, pct, tone) {
+  const kids = [
+    el("div", { className: "ft-label", textContent: label }),
+    el("div", { className: "ft-big" }, el("span", { textContent: big }),
+      sub ? el("span", { className: "ft-sub", textContent: " " + sub }) : ""),
+  ];
+  if (pct != null) {
+    const bar = el("div", { className: "ft-bar" }, el("i", { className: `ft-fill ${tone || ""}` }));
+    bar.firstChild.style.width = Math.max(0, Math.min(100, pct)) + "%";
+    kids.push(bar);
+  }
+  return el("div", { className: "ft-tile" }, ...kids);
+}
+
+function fleetTypeBadge(w) {
+  const t = w.kind === "microvm" ? "VM" : w.agent === "hermes" ? "HRM" : "SBX";
+  return el("span", { className: `type-badge tb-${t.toLowerCase()}`, textContent: t });
+}
+
+function fleetAttention(all) {
+  const row = el("div", { className: "attention" });
+  const add = (count, label, names, go) => {
+    if (!count) return;
+    const item = el("button", { className: "att-item", type: "button" },
+      el("span", { className: "att-n", textContent: String(count) }),
+      el("span", { className: "att-text" },
+        el("strong", { textContent: label }),
+        el("span", { className: "att-sub muted", textContent: names.slice(0, 3).join(", ") })),
+      el("span", { className: "att-go", textContent: "›" }));
+    item.addEventListener("click", go);
+    row.append(item);
+  };
+  const waiting = all.filter((w) => w.waiting > 0);
+  const updates = all.filter((w) => w.updateAvailable);
+  const mail = all.filter((w) => w.mailboxUnread > 0);
+  add(waiting.reduce((s, w) => s + w.waiting, 0), "approvals waiting",
+    waiting.map((w) => w.name), () => waiting[0] && select(waiting[0].name));
+  add(updates.length, "image update" + (updates.length > 1 ? "s" : ""),
+    updates.map((w) => w.name), () => updates[0] && select(updates[0].name));
+  add(mail.reduce((s, w) => s + w.mailboxUnread, 0), "unread mail",
+    mail.map((w) => w.name), () => mail[0] && select(mail[0].name));
+  return row.children.length ? row : null;
+}
+
+function fleetCard(w) {
+  const vm = w.kind === "microvm";
+  const open = () => select(w.name);
+  const name = el("button", { className: "fc-name linkish", type: "button", textContent: w.name });
+  name.addEventListener("click", open);
+  const pills = el("div", { className: "fc-pills" });
+  const cp = el("span", {}); setPill(cp, vm ? "VM" : "container", w.container, CONTAINER_TONE[w.container]);
+  pills.append(cp);
+  if (!w.hermesOff && !w.archived) {
+    const cl = el("span", {}); setPill(cl, agentName(w), w.claude, CLAUDE_TONE[w.claude]); pills.append(cl);
+  }
+  if (w.updateAvailable) pills.append(el("span", { className: "pill warn", textContent: vm ? "new image" : "restart to update" }));
+  const u = w.usage;
+  const usageTxt = u && (u.costUSD > 0 || u.tokens > 0) ? `$${u.costUSD.toFixed(2)} · ${fmtTokens(u.tokens)} tok` : "—";
+  let btn;
+  if (w.waiting > 0) {
+    btn = el("button", { className: "btn primary", type: "button", textContent: `Review ${w.waiting}` });
+    btn.addEventListener("click", open);
+  } else if (w.agent === "claude" && w.claude === "stopped" && !w.archived) {
+    btn = el("button", { className: "btn", type: "button", textContent: "Start Claude" });
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try { await api("POST", wsPath(w.name, "/claude/start")); } catch (e) { /* surfaced on refresh */ }
+      await refresh();
+    });
+  } else {
+    btn = el("button", { className: "btn ghost", type: "button", textContent: "Open" });
+    btn.addEventListener("click", open);
+  }
+  const card = el("div", { className: "fcard" },
+    el("div", { className: "fc-head" }, name, fleetTypeBadge(w)),
+    el("div", { className: "fc-dir muted", textContent: w.dir || "" }),
+    pills,
+    el("div", { className: "fc-foot" }, btn, el("span", { className: "fc-usage muted", textContent: usageTxt })));
+  card.addEventListener("click", (ev) => { if (!ev.target.closest("button")) open(); });
+  return card;
+}
+
+function renderFleet() {
+  const root = $("#fleet");
+  if (!root || state.view !== "fleet") return;
+  const all = state.workspaces.filter((w) => !w.archived);
+  const running = all.filter((w) => w.container === "running").length;
+  const active = all.filter((w) => w.claude === "running").length;
+  const cost = all.reduce((s, w) => s + ((w.usage && w.usage.costUSD) || 0), 0);
+  const s = fleetStats;
+  const head = el("header", { className: "fleet-head" },
+    el("h1", { textContent: "Fleet overview" }),
+    el("p", { className: "muted", textContent: `${all.length} workspace${all.length === 1 ? "" : "s"}` }));
+  const tiles = el("div", { className: "fleet-tiles" },
+    fleetTile("Running", String(running), `/ ${all.length}`, all.length ? running / all.length * 100 : 0, "ok"),
+    fleetTile("Agents active", String(active), "", null),
+    fleetTile("Fleet cost", `$${cost.toFixed(2)}`, "cumulative", null),
+    fleetTile("CPU load", s ? `${s.loadPct}%` : "—", s ? `${s.load1} · ${s.ncpu} cpu` : "", s ? s.loadPct : null,
+      s && s.loadPct > 85 ? "bad" : s && s.loadPct > 60 ? "warn" : "ok"),
+    fleetTile("Memory", s ? fmtBytes(s.memUsed) : "—", s ? `/ ${fmtBytes(s.memTotal)}` : "",
+      s && s.memTotal ? s.memUsed / s.memTotal * 100 : null, "ok"),
+    fleetTile("Disk", s ? fmtBytes(s.diskUsed) : "—", s ? `/ ${fmtBytes(s.diskTotal)}` : "",
+      s && s.diskTotal ? s.diskUsed / s.diskTotal * 100 : null,
+      s && s.diskTotal && s.diskUsed / s.diskTotal > 0.9 ? "warn" : "ok"));
+  const grid = el("div", { className: "fleet-grid" });
+  if (!all.length) grid.append(el("p", { className: "muted", textContent: "No workspaces yet — create one from the sidebar." }));
+  else all.slice().sort((a, b) => a.name.localeCompare(b.name)).forEach((w) => grid.append(fleetCard(w)));
+  const att = fleetAttention(all);
+  const children = [head, tiles];
+  if (att) children.push(att);
+  children.push(el("h2", { className: "fleet-h2", textContent: "Workspaces" }), grid);
+  root.replaceChildren(...children);
+}
+
+async function loadFleet() {
+  renderFleet();
+  try { fleetStats = await api("GET", "host/stats"); } catch { /* keep last */ }
+  renderFleet();
+  if (!fleetStatsTimer) {
+    fleetStatsTimer = setInterval(async () => {
+      if (state.view !== "fleet") { clearInterval(fleetStatsTimer); fleetStatsTimer = null; return; }
+      try { fleetStats = await api("GET", "host/stats"); renderFleet(); } catch { /* keep last */ }
+    }, 6000);
+  }
+}
 
 // ------------------------------------------------------------------ boot (keep last: it uses everything above)
 

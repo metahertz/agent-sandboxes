@@ -585,6 +585,8 @@ async def api(req: Request, w):
         return await settings_api(req, parts[1:], w)
     if parts == ["host"] and m == "GET":
         return await send_json(w, await host_status())
+    if parts == ["host", "stats"] and m == "GET":
+        return await send_json(w, await asyncio.to_thread(host_stats))
     if parts == ["setup", "hermes"] and m == "GET":
         if not features()["hermes"]:
             return await send_json(w, {"error": "Hermes is switched off (Settings → Hermes agents)"}, 409)
@@ -5081,6 +5083,33 @@ async def host_status() -> dict:
             "proxyError": proxy.get("error", ""), "nono": await asyncio.to_thread(netpolicy.nono_caps),
             "caFingerprint": CA_FINGERPRINT,
             "caMade": int((TLS_DIR / "ca.crt").stat().st_mtime) if CA_FINGERPRINT and (TLS_DIR / "ca.crt").is_file() else 0}
+
+
+def host_stats() -> dict:
+    """Live host load, memory and disk, for the fleet overview's tile row."""
+    try:
+        load1 = os.getloadavg()[0]
+    except OSError:
+        load1 = 0.0
+    ncpu = os.cpu_count() or 1
+    mem_total = mem_avail = 0
+    try:
+        txt = Path("/proc/meminfo").read_text()
+        mt = re.search(r"^MemTotal:\s+(\d+) kB", txt, re.M)
+        ma = re.search(r"^MemAvailable:\s+(\d+) kB", txt, re.M)
+        mem_total = int(mt.group(1)) * 1024 if mt else 0
+        mem_avail = int(ma.group(1)) * 1024 if ma else 0
+    except OSError:
+        pass
+    try:
+        du = shutil.disk_usage(PROJECTS_BASE if PROJECTS_BASE.exists() else ROOT)
+        disk_used, disk_total = du.used, du.total
+    except OSError:
+        disk_used = disk_total = 0
+    return {"load1": round(load1, 2), "ncpu": ncpu,
+            "loadPct": round(min(load1 / ncpu, 1.0) * 100) if ncpu else 0,
+            "memUsed": max(mem_total - mem_avail, 0), "memTotal": mem_total,
+            "diskUsed": disk_used, "diskTotal": disk_total}
 
 
 # --------------------------------------------------------------- sandbox proxy

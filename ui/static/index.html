@@ -28,6 +28,12 @@
       </button>
     </header>
 
+    <nav class="top-nav">
+      <button id="fleet-btn" class="ws-item pool-item" type="button" aria-current="false">
+        <span class="n">Overview</span><span class="sub">Fleet status, health and cost at a glance</span>
+      </button>
+    </nav>
+
     <div class="ws-tools">
       <input id="ws-filter" type="search" placeholder="Filter  ( / )" aria-label="Filter workspaces: a name, folder or #tag" title="A name, folder or #tag; / to focus, Esc to clear" autocomplete="off" spellcheck="false">
       <select id="ws-sort" aria-label="Sort workspaces" title="Sort">
@@ -93,6 +99,7 @@
   </aside>
 
   <main class="main">
+    <section id="fleet" class="fleet" hidden></section>
     <section id="empty" class="empty">
       <h1>No workspace selected</h1>
       <p>Each workspace is a project folder, a Claude Code session confined by nono, and a browser sandbox container that only that session can reach.</p>
