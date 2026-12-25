@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Sandboxes — run a fleet of coding agents, boxed in</title>
+<meta name="description" content="Self-hosted web UI to run many Claude Code projects side by side on one host. Each agent is confined to its own sandbox, and the whole fleet is visible — status, cost and what needs you — on one screen.">
+<meta property="og:title" content="Agent Sandboxes">
+<meta property="og:description" content="Run a fleet of coding agents on your own host. Each one boxed in. The whole fleet on one screen.">
+<meta property="og:type" content="website">
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f6f6f4; --surface: #ffffff; --sunken: #eeeeea; --line: #dcdcd6;
+    --fg: #1d1d1b; --muted: #6b6b66; --accent: #c2410c; --accent-fg: #fff;
+    --ok: #15803d; --purple: #7c3aed; --radius: 10px;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --maxw: 1120px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg: #131312; --surface: #1c1c1a; --sunken: #242422; --line: #33332f;
+      --fg: #e8e8e3; --muted: #9a9a93; --accent: #f97316; --accent-fg: #1b1004;
+      --ok: #4ade80; --purple: #a78bfa;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans);
+    line-height: 1.55; -webkit-font-smoothing: antialiased; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, .mono { font-family: var(--mono); font-size: .92em; }
+  .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 22px; }
+  .eyebrow { font-family: var(--mono); font-size: 12.5px; letter-spacing: .08em; text-transform: uppercase;
+    color: var(--accent); font-weight: 600; }
+  h1, h2, h3 { letter-spacing: -.02em; line-height: 1.12; margin: 0; }
+
+  /* nav */
+  header.nav { position: sticky; top: 0; z-index: 10; backdrop-filter: blur(8px);
+    background: color-mix(in srgb, var(--bg) 86%, transparent); border-bottom: 1px solid var(--line); }
+  .nav .wrap { display: flex; align-items: center; gap: 16px; height: 58px; }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 650; letter-spacing: -.01em; }
+  .brand .dot { width: 20px; height: 20px; border-radius: 6px; background: var(--accent);
+    display: grid; place-items: center; color: var(--accent-fg); font-family: var(--mono); font-size: 13px; font-weight: 700; }
+  .nav .sp { flex: 1; }
+  .nav a.link { color: var(--muted); font-size: 14.5px; font-weight: 550; }
+  .nav a.link:hover { color: var(--fg); text-decoration: none; }
+  .btn { display: inline-flex; align-items: center; gap: 7px; font: inherit; font-weight: 600; font-size: 14.5px;
+    padding: 9px 16px; border-radius: 8px; border: 1px solid var(--line); cursor: pointer; }
+  .btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  .btn.primary:hover { text-decoration: none; filter: brightness(1.05); }
+  .btn.ghost { background: var(--surface); color: var(--fg); }
+  .btn.ghost:hover { text-decoration: none; background: var(--sunken); }
+  @media (max-width: 680px) { .nav a.link { display: none; } }
+
+  /* hero */
+  .hero { padding: 66px 0 30px; }
+  .hero h1 { font-size: clamp(34px, 5.4vw, 58px); font-weight: 720; margin: 16px 0 0; max-width: 16ch; }
+  .hero .lede { font-size: clamp(16px, 2.1vw, 20px); color: var(--muted); margin: 18px 0 0; max-width: 56ch; }
+  .hero .cta { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 26px; align-items: center; }
+  .hero .meta { margin-top: 16px; font-size: 13.5px; color: var(--muted); }
+  .shot { margin-top: 44px; border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+    background: var(--surface); box-shadow: 0 30px 80px -40px rgba(0,0,0,.4); }
+  .shot .bar { display: flex; align-items: center; gap: 7px; padding: 10px 14px; border-bottom: 1px solid var(--line);
+    background: var(--sunken); }
+  .shot .bar i { width: 11px; height: 11px; border-radius: 50%; background: var(--line); display: inline-block; }
+  .shot .bar .u { margin-left: 10px; font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .shot img { display: block; width: 100%; height: auto; }
+
+  /* strip of trust badges */
+  .trust { display: flex; flex-wrap: wrap; gap: 10px 26px; margin-top: 30px; color: var(--muted);
+    font-size: 13.5px; align-items: center; }
+  .trust b { color: var(--fg); font-weight: 600; }
+  .trust .chk { color: var(--ok); font-weight: 700; }
+
+  /* sections */
+  section.block { padding: 58px 0; border-top: 1px solid var(--line); }
+  .block h2 { font-size: clamp(26px, 3.4vw, 36px); font-weight: 680; max-width: 20ch; }
+  .block .sub { color: var(--muted); margin: 12px 0 0; max-width: 62ch; font-size: 16.5px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; margin-top: 34px; }
+  .card { border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius); padding: 20px; }
+  .card .n { font-family: var(--mono); font-size: 12px; color: var(--accent); font-weight: 600; }
+  .card h3 { font-size: 17.5px; font-weight: 640; margin: 8px 0 0; }
+  .card p { margin: 9px 0 0; color: var(--muted); font-size: 14.5px; }
+  .card p .how { color: var(--fg); }
+
+  /* spotlight */
+  .spot { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 34px;
+    display: grid; grid-template-columns: 1.1fr 1fr; gap: 34px; align-items: center; margin-top: 34px; }
+  @media (max-width: 820px) { .spot { grid-template-columns: 1fr; } }
+  .spot h3 { font-size: 24px; font-weight: 680; }
+  .spot .lead { color: var(--muted); margin: 12px 0 0; }
+  .spot ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+  .spot li { display: flex; gap: 11px; align-items: flex-start; font-size: 14.5px; }
+  .spot li .chk { color: var(--ok); font-weight: 800; flex: none; margin-top: 1px; }
+  .spot li b { font-weight: 640; }
+  .spot li span { color: var(--muted); }
+
+  /* capability chips */
+  .chips { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 28px; }
+  .chip { border: 1px solid var(--line); background: var(--surface); border-radius: 999px;
+    padding: 7px 14px; font-size: 13.5px; font-weight: 550; }
+  .chip b { color: var(--accent); font-weight: 700; margin-right: 2px; }
+
+  .two-shot { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 30px; }
+  @media (max-width: 760px) { .two-shot { grid-template-columns: 1fr; } }
+  .two-shot figure { margin: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--surface); }
+  .two-shot img { display: block; width: 100%; height: auto; }
+  .two-shot figcaption { padding: 11px 15px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--line); }
+
+  /* how it works */
+  .flow { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-top: 30px; }
+  .step { border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; background: var(--surface); }
+  .step .k { font-family: var(--mono); color: var(--accent); font-weight: 700; font-size: 13px; }
+  .step h4 { margin: 8px 0 0; font-size: 15.5px; }
+  .step p { margin: 6px 0 0; color: var(--muted); font-size: 13.5px; }
+
+  /* cta */
+  .final { text-align: center; padding: 70px 0 60px; }
+  .final h2 { margin: 0 auto; }
+  .final .sub { margin: 14px auto 0; }
+  .final .cta { justify-content: center; display: flex; gap: 12px; flex-wrap: wrap; margin-top: 26px; }
+  .codebox { font-family: var(--mono); font-size: 13.5px; background: var(--sunken); border: 1px solid var(--line);
+    border-radius: 10px; padding: 14px 16px; margin: 26px auto 0; max-width: 560px; text-align: left; color: var(--fg); overflow-x: auto; }
+  .codebox .c { color: var(--muted); }
+
+  footer { border-top: 1px solid var(--line); padding: 26px 0; color: var(--muted); font-size: 13.5px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; }
+  footer .sp { flex: 1; }
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <span class="brand"><span class="dot">A</span> Agent Sandboxes</span>
+    <span class="sp"></span>
+    <a class="link" href="#problems">Why</a>
+    <a class="link" href="#trust">Trust</a>
+    <a class="link" href="#capabilities">Capabilities</a>
+    <a class="btn ghost" href="https://github.com/metahertz/agent-sandboxes">GitHub</a>
+  </div>
+</header>
+
+<main>
+  <!-- HERO (light over product) -->
+  <section class="hero">
+    <div class="wrap">
+      <span class="eyebrow">Self-hosted · open source · your host, your keys</span>
+      <h1>Run a fleet of coding agents. Keep them boxed in.</h1>
+      <p class="lede">Agent Sandboxes runs many Claude Code projects side by side on one host.
+        Each agent is confined to its own sandbox — and the whole fleet is visible at a glance:
+        status, cost, and what needs you, on one screen.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/metahertz/agent-sandboxes#setup">Get started</a>
+        <a class="btn ghost" href="https://github.com/metahertz/agent-sandboxes">View on GitHub →</a>
+      </div>
+      <div class="trust">
+        <span><span class="chk">✓</span> <b>Independently audited</b>, clean-room built image</span>
+        <span><span class="chk">✓</span> <b>SBOM</b> + grype-gated CI</span>
+        <span><span class="chk">✓</span> Pinned per host by <b>digest</b></span>
+      </div>
+
+      <div class="shot">
+        <div class="bar"><i></i><i></i><i></i><span class="u">https://your-host/  ·  Overview</span></div>
+        <img src="screenshots/fleet-overview.png" width="1200"
+             alt="The fleet overview: host-health tiles (running, agents active, fleet cost, CPU, memory, disk), a needs-attention strip, and a grid of workspace cards each with status and one action.">
+      </div>
+    </div>
+  </section>
+
+  <!-- PROBLEMS -->
+  <section class="block" id="problems">
+    <div class="wrap">
+      <span class="eyebrow">Why it exists</span>
+      <h2>The problems that show up the moment you run more than one agent</h2>
+      <p class="sub">Coding agents are powerful and productive — and they run shell commands, reach the network, and hold
+        your keys. Run several at once and the real questions are isolation, visibility and trust. Agent Sandboxes is
+        built around those.</p>
+
+      <div class="grid">
+        <div class="card">
+          <div class="n">01 · Blast radius</div>
+          <h3>One agent shouldn't reach another's files, keys or network</h3>
+          <p>An agent that goes wrong — or off-script — can touch a lot. <span class="how">Each workspace is a
+            <code>nono</code>-confined Claude session plus its own container or microVM, with egress limited to a
+            per-workspace allowlist. Isolation is the default, not a setting.</span></p>
+        </div>
+        <div class="card">
+          <div class="n">02 · Fleet chaos</div>
+          <h3>Many agents, many terminals, no overview</h3>
+          <p>Juggling tmux panes and browser tabs doesn't scale. <span class="how">The Overview puts every workspace,
+            its container and agent status, its cost and whatever is waiting on you — approvals, updates, mail — on a
+            single screen.</span></p>
+        </div>
+        <div class="card">
+          <div class="n">03 · Spend &amp; visibility</div>
+          <h3>You can't see what agents are doing or costing</h3>
+          <p>Token spend hides inside each session. <span class="how">Per-workspace metrics — CPU, memory, disk,
+            network denials, and Claude cost + tokens — are read from Claude Code's own figures and exported to
+            Prometheus / Grafana.</span></p>
+        </div>
+        <div class="card">
+          <div class="n">04 · Supply-chain trust</div>
+          <h3>What's actually in the sandbox image?</h3>
+          <p>Base images are a blind spot. <span class="how">The sandbox image is clean-room, buildable from source and
+            pinned via <code>sandbox.lock</code>; CI generates an SBOM and gates on <code>grype</code>; every host pins
+            it by digest.</span></p>
+        </div>
+        <div class="card">
+          <div class="n">05 · Agents that talk</div>
+          <h3>Letting workspaces message each other, safely</h3>
+          <p>A project workspace briefing a writer workspace is useful — and risky if unmediated. <span class="how">The
+            host brokers an opt-in mailbox; every message waits for your approval before the recipient can read
+            it.</span></p>
+        </div>
+        <div class="card">
+          <div class="n">06 · Human in the loop</div>
+          <h3>Approve what matters, ignore what doesn't</h3>
+          <p>Full autonomy is rarely what you want. <span class="how">Network and command requests that fall outside the
+            rules queue up for a quick yes/no — per workspace, from the same UI.</span></p>
+        </div>
+        <div class="card">
+          <div class="n">07 · Sharing work</div>
+          <h3>Show a running workspace without opening your host</h3>
+          <p>Demos shouldn't mean port-forwards. <span class="how">Guest links are served through your own VPS relay over
+            a reverse tunnel — only guest pages go through it, never the management UI.</span></p>
+        </div>
+        <div class="card">
+          <div class="n">08 · Staying current</div>
+          <h3>Knowing when a workspace is on a stale image</h3>
+          <p>Drift is silent. <span class="how">The UI flags workspaces running an older sandbox image and reloads them
+            on request — no guesswork about what's deployed where.</span></p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TRUST SPOTLIGHT -->
+  <section class="block" id="trust">
+    <div class="wrap">
+      <span class="eyebrow">Trust &amp; provenance</span>
+      <h2>Independently audited. Clean-room built.</h2>
+      <p class="sub">You're handing agents a shell and your credentials — the ground they stand on should be something
+        you can inspect and rebuild yourself. Here's what's true today, and nothing more.</p>
+
+      <div class="spot">
+        <div>
+          <h3>What you can verify</h3>
+          <p class="lead">No black-box base image. The pieces that matter are reproducible, scanned, and pinned — and the
+            claims below are exactly the ones the project can back up.</p>
+        </div>
+        <ul>
+          <li><span class="chk">✓</span><span><b>Buildable from source.</b> The sandbox image builds locally and in CI,
+            pinned via <code>sandbox.lock</code>.</span></li>
+          <li><span class="chk">✓</span><span><b>SBOM + vulnerability gate.</b> CI generates a software bill of materials
+            and fails the build on high-severity findings (<code>grype --fail-on high</code>).</span></li>
+          <li><span class="chk">✓</span><span><b>API key enforced.</b> The sandbox container only answers requests that
+            carry the per-host key the UI injects.</span></li>
+          <li><span class="chk">✓</span><span><b>Pinned per host by digest.</b> Every host runs an image it pulled by
+            digest — not a floating tag.</span></li>
+          <li><span class="chk">✓</span><span><b>P-384 key policy.</b> TLS and the proxy CAs use P-384; SSH uses
+            RSA-4096. No weak curves.</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- CAPABILITIES -->
+  <section class="block" id="capabilities">
+    <div class="wrap">
+      <span class="eyebrow">Everything in one place</span>
+      <h2>A full workbench per agent — and the controls around it</h2>
+      <p class="sub">Each workspace gives the agent (and you) a complete set of surfaces, with the access, sharing and
+        monitoring controls alongside. No stitching tools together.</p>
+
+      <div class="chips">
+        <span class="chip"><b>·</b> Claude / Hermes terminal</span>
+        <span class="chip"><b>·</b> Chromium + VNC browser</span>
+        <span class="chip"><b>·</b> VS Code</span>
+        <span class="chip"><b>·</b> Shell</span>
+        <span class="chip"><b>·</b> File browser</span>
+        <span class="chip"><b>·</b> Live logs</span>
+        <span class="chip"><b>·</b> Builds</span>
+        <span class="chip"><b>·</b> Access &amp; keys</span>
+        <span class="chip"><b>·</b> Guest sharing</span>
+        <span class="chip"><b>·</b> Monitoring</span>
+        <span class="chip"><b>·</b> Backups</span>
+      </div>
+
+      <div class="two-shot">
+        <figure>
+          <img src="screenshots/workspace-claude.png" alt="A workspace's Claude tab with Claude Code running sandboxed inside the project.">
+          <figcaption>Claude Code, sandboxed, running in the project folder.</figcaption>
+        </figure>
+        <figure>
+          <img src="screenshots/workspace-browser.png" alt="A workspace's Browser tab: a Chromium session inside the sandbox container.">
+          <figcaption>A real browser — Chromium over VNC — scoped to the workspace.</figcaption>
+        </figure>
+      </div>
+
+      <div class="flow">
+        <div class="step"><div class="k">how it works · 1</div><h4>A project folder</h4>
+          <p>Each workspace is a folder under <code>~/projects/&lt;name&gt;</code> — your code, read/write.</p></div>
+        <div class="step"><div class="k">how it works · 2</div><h4>A confined agent</h4>
+          <p>Claude Code runs inside <code>nono</code>, reaching the network only through an allowlisting proxy.</p></div>
+        <div class="step"><div class="k">how it works · 3</div><h4>Its own sandbox</h4>
+          <p>A per-workspace container (or microVM) carries the browser, VS Code, shell and MCP — reachable only by that
+            session.</p></div>
+        <div class="step"><div class="k">how it works · 4</div><h4>One web UI</h4>
+          <p>The UI manages every workspace over TLS: create, run, approve, share, monitor, back up.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- FINAL CTA -->
+  <section class="final">
+    <div class="wrap">
+      <span class="eyebrow">Self-hosted</span>
+      <h2>Your host. Your keys. Your fleet.</h2>
+      <p class="sub">Clone it, run the installer, open the UI. No SaaS in the loop — the agents, the secrets and the data
+        stay on hardware you control.</p>
+      <div class="codebox"><span class="c"># on your host</span><br>
+        git clone https://github.com/metahertz/agent-sandboxes<br>
+        cd agent-sandboxes &amp;&amp; bin/install-host</div>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/metahertz/agent-sandboxes#setup">Read the setup guide</a>
+        <a class="btn ghost" href="https://github.com/metahertz/agent-sandboxes">Star on GitHub ★</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span class="brand"><span class="dot">A</span> Agent Sandboxes</span>
+    <span class="sp"></span>
+    <span>Self-hosted · open source</span>
+    <a href="https://github.com/metahertz/agent-sandboxes">github.com/metahertz/agent-sandboxes</a>
+  </div>
+</footer>
+
+</body>
+</html>
