@@ -88,6 +88,28 @@
   .card p { margin: 9px 0 0; color: var(--muted); font-size: 14.5px; }
   .card p .how { color: var(--fg); }
 
+  /* who it's for */
+  .persona-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 30px; }
+  @media (max-width: 760px) { .persona-row { grid-template-columns: 1fr; } }
+  .persona { border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius); padding: 20px; }
+  .persona .tag, .you .tag { font-family: var(--mono); font-size: 11.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
+  .persona h3 { margin: 9px 0 0; font-size: 17px; font-weight: 640; }
+  .persona p { margin: 10px 0 0; color: var(--muted); font-size: 14.5px; }
+  .persona .miss { display: block; margin-top: 7px; color: var(--accent); font-weight: 600; }
+  .you { margin-top: 16px; border: 1px solid var(--accent); border-left-width: 3px; background: var(--surface);
+    border-radius: var(--radius); padding: 22px 24px; }
+  .you .tag { color: var(--accent); }
+  .you h3 { margin: 9px 0 0; font-size: 20px; font-weight: 680; }
+  .you p { margin: 11px 0 0; color: var(--fg); font-size: 15.5px; max-width: 70ch; }
+
+  /* why us */
+  .whyus .card .n { text-transform: none; letter-spacing: 0; font-size: 12px; }
+  .use-instead { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); font-size: 13px; color: var(--muted); }
+  .use-instead b { color: var(--fg); font-weight: 650; }
+  .roadmap { margin-top: 24px; font-size: 14px; color: var(--muted); border: 1px dashed var(--line);
+    border-radius: var(--radius); padding: 14px 18px; background: var(--surface); }
+  .roadmap b { color: var(--fg); }
+
   /* spotlight */
   .spot { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 34px;
     display: grid; grid-template-columns: 1.1fr 1fr; gap: 34px; align-items: center; margin-top: 34px; }
@@ -139,7 +161,8 @@
   <div class="wrap">
     <span class="brand"><span class="dot">A</span> Agent Sandboxes</span>
     <span class="sp"></span>
-    <a class="link" href="#problems">Why</a>
+    <a class="link" href="#whoitsfor">Who it's for</a>
+    <a class="link" href="#whyus">Why us</a>
     <a class="link" href="#trust">Trust</a>
     <a class="link" href="#capabilities">Capabilities</a>
     <a class="btn ghost" href="https://github.com/metahertz/agent-sandboxes">GitHub</a>
@@ -152,9 +175,9 @@
     <div class="wrap">
       <span class="eyebrow">Self-hosted · open source · your host, your keys</span>
       <h1>Run a fleet of coding agents. Keep them boxed in.</h1>
-      <p class="lede">Agent Sandboxes runs many Claude Code projects side by side on one host.
-        Each agent is confined to its own sandbox — and the whole fleet is visible at a glance:
-        status, cost, and what needs you, on one screen.</p>
+      <p class="lede">Agent Sandboxes runs many Claude Code projects side by side on one host — the workspace for
+        running your own fleet, without an enterprise contract or a weekend of DIY glue. Each agent is boxed in; the
+        whole fleet is visible at a glance: status, cost, and what needs you, on one screen.</p>
       <div class="cta">
         <a class="btn primary" href="https://github.com/metahertz/agent-sandboxes#setup">Get started</a>
         <a class="btn ghost" href="https://github.com/metahertz/agent-sandboxes">View on GitHub →</a>
@@ -169,6 +192,36 @@
         <div class="bar"><i></i><i></i><i></i><span class="u">https://your-host/  ·  Overview</span></div>
         <img src="screenshots/fleet-overview.png" width="1200"
              alt="The fleet overview: host-health tiles (running, agents active, fleet cost, CPU, memory, disk), a needs-attention strip, and a grid of workspace cards each with status and one action.">
+      </div>
+    </div>
+  </section>
+
+  <!-- WHO IT'S FOR -->
+  <section class="block" id="whoitsfor">
+    <div class="wrap">
+      <span class="eyebrow">Who it's for</span>
+      <h2>Built for the individual AI dev — not the org chart, not the SDK</h2>
+      <p class="sub">Agent tooling today is built for two buyers. The solo developer who just wants to run their own
+        fleet of agents fell through the gap between them.</p>
+      <div class="persona-row">
+        <div class="persona">
+          <div class="tag">Enterprise platforms</div>
+          <h3>Coder · Ona (Gitpod) · Codespaces</h3>
+          <p>SSO, seat pricing, governance and ops overhead — priced and shaped for a platform team.
+            <span class="miss">Too much machine for one developer.</span></p>
+        </div>
+        <div class="persona">
+          <div class="tag">Sandbox APIs</div>
+          <h3>E2B · Daytona · Modal</h3>
+          <p>Per-sandbox-hour primitives you wire together yourself. Great if you're building an agent product.
+            <span class="miss">An SDK and a meter, not a workspace.</span></p>
+        </div>
+      </div>
+      <div class="you">
+        <div class="tag">You</div>
+        <h3>Running your own fleet of agents, on hardware you control</h3>
+        <p>You don't need an enterprise contract, and you don't want a weekend of glue code and tmux. You want your
+          agents boxed in, visible, and manageable — set up once, used every day. That's the gap Agent Sandboxes fills.</p>
       </div>
     </div>
   </section>
@@ -237,6 +290,61 @@
             on request — no guesswork about what's deployed where.</span></p>
         </div>
       </div>
+    </div>
+  </section>
+
+  <!-- WHY US -->
+  <section class="block" id="whyus">
+    <div class="wrap">
+      <span class="eyebrow">Why us</span>
+      <h2>Why Agent Sandboxes over the other self-hosted options</h2>
+      <p class="sub">A wave of open-source tools now boxes agents too — CLI wrappers, orchestrators and isolation
+        runtimes. Here's what we deliberately do differently, and — honestly — when you'd pick one of them instead.</p>
+
+      <div class="grid whyus">
+        <div class="card">
+          <div class="n">Depth, not a lowest-common-denominator box</div>
+          <h3>Claude-native, not "a few CLIs on PATH"</h3>
+          <p>Multi-agent boxes install several agent CLIs and hand you a shell — they don't integrate any of them.
+            We go deep on Claude Code: per-workspace cost from Claude's own figures, MCP wired into the sandbox,
+            approvals, session handling. Hermes shows the workspace model generalizes beyond one agent.</p>
+          <p class="use-instead"><b>Pick a multi-agent box instead if</b> you want Codex, Aider, Gemini and Copilot
+            side by side — Eclipse Enclave or envhaven are good at that.</p>
+        </div>
+
+        <div class="card">
+          <div class="n">Independent &amp; inspectable</div>
+          <h3>Trust by verification, not by logo</h3>
+          <p>No vendor roadmap, no telemetry, nothing phones home — your host, your keys. In place of a foundation
+            badge we hand you proof: a clean-room, buildable-from-source image, SBOM + grype-gated CI, pinned per
+            host by digest. Don't trust us — rebuild it and scan it.</p>
+          <p class="use-instead"><b>Pick a foundation-backed option instead if</b> you need vendor governance for
+            procurement — Eclipse Enclave and NVIDIA OpenShell carry that weight.</p>
+        </div>
+
+        <div class="card">
+          <div class="n">One installer, then a fleet</div>
+          <h3>Setup you pay once — because it isn't throwaway</h3>
+          <p>A one-line <code>docker run</code> gives you a box for an afternoon. We're a persistent, multi-workspace
+            host: systemd, TLS, the egress proxy and per-workspace isolation aren't ceremony — they're the product.
+            Set it up once with <code>bin/install-host</code>; every workspace after that is one click.</p>
+          <p class="use-instead"><b>Pick a throwaway box instead if</b> you just need to sandbox one agent for an
+            afternoon — don't stand up a host for that.</p>
+        </div>
+
+        <div class="card">
+          <div class="n">Web-first + real guest sharing</div>
+          <h3>Reachable anywhere — and shareable to anyone</h3>
+          <p>The UI runs in any browser, including mobile — nothing to install. And guest links go out over your own
+            domain with Let's Encrypt certs, so you can show a running workspace to a client or teammate who isn't on
+            your private network.</p>
+          <p class="use-instead"><b>Pick a mesh/native tool instead if</b> you only need private personal access
+            (Tailscale-native tools are simpler) or a native mobile app today (Orb has one).</p>
+        </div>
+      </div>
+
+      <p class="roadmap"><b>What's next —</b> a 2-minute quick-start mode, optional Tailscale for personal access, and
+        more agents. We'd rather tell you what's coming than pretend the gaps aren't there.</p>
     </div>
   </section>
 
