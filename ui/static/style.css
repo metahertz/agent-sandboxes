@@ -523,3 +523,19 @@ body.stale .ws-list, body.stale #detail .detail-head .pill { opacity: .55; trans
   border: 1px solid var(--line); color: var(--muted); }
 .tb-vm { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .tb-hrm { color: #7c3aed; border-color: color-mix(in srgb, #7c3aed 45%, var(--line)); }
+
+/* ---- Settings sub-navigation (v2): left nav column + grouped cards ---- */
+#settings .pool-body.settings-v2 { display: grid; grid-template-columns: 210px minmax(0, 1fr);
+  column-gap: 24px; row-gap: 14px; align-items: start; }
+#settings .settings-nav { grid-column: 1; grid-row: 1 / span 99; position: sticky; top: 0; align-self: start;
+  display: flex; flex-direction: column; gap: 2px; }
+#settings .pool-body.settings-v2 > .settings-form { grid-column: 2; }
+.settings-navitem { all: unset; cursor: pointer; padding: 8px 12px; border-radius: 7px; color: var(--muted);
+  font-size: 14px; font-weight: 550; line-height: 1.25; }
+.settings-navitem:hover { background: var(--sunken); color: var(--fg); }
+.settings-navitem[aria-current="true"] { background: var(--sunken); color: var(--fg); box-shadow: inset 2px 0 0 var(--accent); }
+@media (max-width: 760px) {
+  #settings .pool-body.settings-v2 { grid-template-columns: 1fr; }
+  #settings .settings-nav { grid-column: 1; grid-row: auto; position: static; flex-direction: row; flex-wrap: wrap; }
+  #settings .pool-body.settings-v2 > .settings-form { grid-column: 1; }
+}

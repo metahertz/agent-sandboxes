@@ -3231,6 +3231,56 @@ async function loadSettings() {
   } catch (e) {
     monMsg(e.message, true);
   }
+  if (!settingsNavBuilt) buildSettingsNav();
+  showSettingsGroup(settingsGroup);
+}
+
+// settings sub-navigation: group the existing cards into panes, show one at a time.
+const SETTINGS_GROUPS = [
+  ["account", "Account & sign-in"], ["agents", "Agents"], ["image", "Image & updates"],
+  ["mailbox", "Mailbox"], ["sharing", "Sharing relay"], ["security", "Security & keys"],
+  ["monitoring", "Monitoring"], ["backups", "Backups"],
+];
+const SETTINGS_TITLE_GROUP = {
+  "Sign-in": "account", "Hermes agents": "agents", "Sandbox notes for CLAUDE.md": "agents",
+  "Sandbox image updates": "image", "Workspace mailbox": "mailbox", "Sharing relay": "sharing",
+  "Key policy": "security", "Monitoring": "monitoring", "Where data goes": "monitoring",
+  "Local Grafana": "monitoring", "Claude Code telemetry": "monitoring", "Backup to a NAS": "backups",
+  "What to back up": "backups", "Schedule and retention": "backups", "Backups on the NAS": "backups",
+};
+let settingsGroup = "account";
+let settingsNavBuilt = false;
+
+function settingsBody() { return $("#settings .pool-body"); }
+
+function buildSettingsNav() {
+  const body = settingsBody(), nav = $("#settings-nav");
+  if (!body || !nav) return;
+  for (const card of body.querySelectorAll(".card")) {
+    const h2 = card.querySelector("h2");
+    card.dataset.sgroup = (h2 && SETTINGS_TITLE_GROUP[h2.textContent.trim()]) || "account";
+  }
+  const present = SETTINGS_GROUPS.filter(([k]) => body.querySelector(`.card[data-sgroup="${k}"]`));
+  nav.replaceChildren(...present.map(([k, label]) => {
+    const b = el("button", { className: "settings-navitem", type: "button", textContent: label });
+    b.dataset.sgroup = k;
+    b.addEventListener("click", () => showSettingsGroup(k));
+    return b;
+  }));
+  if (!present.some(([k]) => k === settingsGroup)) settingsGroup = present.length ? present[0][0] : "account";
+  settingsNavBuilt = true;
+}
+
+function showSettingsGroup(k) {
+  settingsGroup = k;
+  const body = settingsBody(), nav = $("#settings-nav");
+  if (!body || !nav) return;
+  for (const card of body.querySelectorAll(".card")) card.hidden = card.dataset.sgroup !== k;
+  // collapse the container groups (.settings-form) that have no visible card this view
+  for (const form of body.querySelectorAll(".settings-form")) {
+    form.hidden = !form.querySelector(".card:not([hidden])");
+  }
+  for (const b of nav.children) b.setAttribute("aria-current", String(b.dataset.sgroup === k));
 }
 
 // sandbox notes appended to workspaces' CLAUDE.md
