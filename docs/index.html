@@ -196,6 +196,53 @@
     </div>
   </section>
 
+  <!-- CAPABILITIES -->
+  <section class="block" id="capabilities">
+    <div class="wrap">
+      <span class="eyebrow">Everything in one place</span>
+      <h2>A full workbench per agent — and the controls around it</h2>
+      <p class="sub">Each workspace gives the agent (and you) a complete set of surfaces, with the access, sharing and
+        monitoring controls alongside. No stitching tools together.</p>
+
+      <div class="chips">
+        <span class="chip"><b>·</b> Claude / Hermes terminal</span>
+        <span class="chip"><b>·</b> Chromium + VNC browser</span>
+        <span class="chip"><b>·</b> VS Code</span>
+        <span class="chip"><b>·</b> Shell</span>
+        <span class="chip"><b>·</b> File browser</span>
+        <span class="chip"><b>·</b> Live logs</span>
+        <span class="chip"><b>·</b> Builds</span>
+        <span class="chip"><b>·</b> Access &amp; keys</span>
+        <span class="chip"><b>·</b> Guest sharing</span>
+        <span class="chip"><b>·</b> Monitoring</span>
+        <span class="chip"><b>·</b> Backups</span>
+      </div>
+
+      <div class="two-shot">
+        <figure>
+          <img src="screenshots/workspace-claude.png" alt="A workspace's Claude tab with Claude Code running sandboxed inside the project.">
+          <figcaption>Claude Code, sandboxed, running in the project folder.</figcaption>
+        </figure>
+        <figure>
+          <img src="screenshots/workspace-browser.png" alt="A workspace's Browser tab: a Chromium session inside the sandbox container.">
+          <figcaption>A real browser — Chromium over VNC — scoped to the workspace.</figcaption>
+        </figure>
+      </div>
+
+      <div class="flow">
+        <div class="step"><div class="k">how it works · 1</div><h4>A project folder</h4>
+          <p>Each workspace is a folder under <code>~/projects/&lt;name&gt;</code> — your code, read/write.</p></div>
+        <div class="step"><div class="k">how it works · 2</div><h4>A confined agent</h4>
+          <p>Claude Code runs inside <code>nono</code>, reaching the network only through an allowlisting proxy.</p></div>
+        <div class="step"><div class="k">how it works · 3</div><h4>Its own sandbox</h4>
+          <p>A per-workspace container (or microVM) carries the browser, VS Code, shell and MCP — reachable only by that
+            session.</p></div>
+        <div class="step"><div class="k">how it works · 4</div><h4>One web UI</h4>
+          <p>The UI manages every workspace over TLS: create, run, approve, share, monitor, back up.</p></div>
+      </div>
+    </div>
+  </section>
+
   <!-- WHO IT'S FOR -->
   <section class="block" id="whoitsfor">
     <div class="wrap">
@@ -374,53 +421,6 @@
           <li><span class="chk">✓</span><span><b>P-384 key policy.</b> TLS and the proxy CAs use P-384; SSH uses
             RSA-4096. No weak curves.</span></li>
         </ul>
-      </div>
-    </div>
-  </section>
-
-  <!-- CAPABILITIES -->
-  <section class="block" id="capabilities">
-    <div class="wrap">
-      <span class="eyebrow">Everything in one place</span>
-      <h2>A full workbench per agent — and the controls around it</h2>
-      <p class="sub">Each workspace gives the agent (and you) a complete set of surfaces, with the access, sharing and
-        monitoring controls alongside. No stitching tools together.</p>
-
-      <div class="chips">
-        <span class="chip"><b>·</b> Claude / Hermes terminal</span>
-        <span class="chip"><b>·</b> Chromium + VNC browser</span>
-        <span class="chip"><b>·</b> VS Code</span>
-        <span class="chip"><b>·</b> Shell</span>
-        <span class="chip"><b>·</b> File browser</span>
-        <span class="chip"><b>·</b> Live logs</span>
-        <span class="chip"><b>·</b> Builds</span>
-        <span class="chip"><b>·</b> Access &amp; keys</span>
-        <span class="chip"><b>·</b> Guest sharing</span>
-        <span class="chip"><b>·</b> Monitoring</span>
-        <span class="chip"><b>·</b> Backups</span>
-      </div>
-
-      <div class="two-shot">
-        <figure>
-          <img src="screenshots/workspace-claude.png" alt="A workspace's Claude tab with Claude Code running sandboxed inside the project.">
-          <figcaption>Claude Code, sandboxed, running in the project folder.</figcaption>
-        </figure>
-        <figure>
-          <img src="screenshots/workspace-browser.png" alt="A workspace's Browser tab: a Chromium session inside the sandbox container.">
-          <figcaption>A real browser — Chromium over VNC — scoped to the workspace.</figcaption>
-        </figure>
-      </div>
-
-      <div class="flow">
-        <div class="step"><div class="k">how it works · 1</div><h4>A project folder</h4>
-          <p>Each workspace is a folder under <code>~/projects/&lt;name&gt;</code> — your code, read/write.</p></div>
-        <div class="step"><div class="k">how it works · 2</div><h4>A confined agent</h4>
-          <p>Claude Code runs inside <code>nono</code>, reaching the network only through an allowlisting proxy.</p></div>
-        <div class="step"><div class="k">how it works · 3</div><h4>Its own sandbox</h4>
-          <p>A per-workspace container (or microVM) carries the browser, VS Code, shell and MCP — reachable only by that
-            session.</p></div>
-        <div class="step"><div class="k">how it works · 4</div><h4>One web UI</h4>
-          <p>The UI manages every workspace over TLS: create, run, approve, share, monitor, back up.</p></div>
       </div>
     </div>
   </section>
