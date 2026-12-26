@@ -109,6 +109,9 @@
   .roadmap { margin-top: 24px; font-size: 14px; color: var(--muted); border: 1px dashed var(--line);
     border-radius: var(--radius); padding: 14px 18px; background: var(--surface); }
   .roadmap b { color: var(--fg); }
+  .roadmap.trycta { display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+  .roadmap.trycta > div { flex: 1 1 320px; }
+  .roadmap.trycta .btn { flex: none; }
 
   /* spotlight */
   .spot { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 34px;
@@ -391,8 +394,11 @@
         </div>
       </div>
 
-      <p class="roadmap"><b>What's next —</b> a 2-minute quick-start mode, optional Tailscale for personal access, and
-        more agents. We'd rather tell you what's coming than pretend the gaps aren't there.</p>
+      <div class="roadmap trycta">
+        <div><b>See it on your own host.</b> One installer sets up the whole thing — then every workspace is one
+          click. No SaaS in the loop, no signup, nothing phones home.</div>
+        <a class="btn primary" href="https://github.com/metahertz/agent-sandboxes#setup">Install in minutes →</a>
+      </div>
     </div>
   </section>
 
