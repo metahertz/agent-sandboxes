@@ -716,7 +716,7 @@
     <section id="pool" class="pool" hidden>
       <header class="detail-head"><div class="title">
         <h1>Keys &amp; tokens</h1>
-        <p class="meta">Stored on the host in ~/agent-sandboxes/secrets (0600). Tick a box to give that workspace access.</p>
+        <p class="meta">Stored on the host in ~/agent-sandboxes/secrets (0600). Add a workspace to give it access.</p>
       </div></header>
 
       <div class="pool-body">
@@ -743,7 +743,7 @@
               <button class="btn ghost" type="button" data-cancel>Cancel</button></div>
             <p class="form-msg" role="status"></p>
           </form>
-          <div class="matrix-wrap"><table class="matrix" id="m-ssh"></table></div>
+          <div class="assignlist" id="m-ssh"></div>
         </section>
 
         <section class="card">
@@ -847,7 +847,7 @@
               <button class="btn ghost" type="button" data-cancel>Cancel</button></div>
             <p class="form-msg" role="status"></p>
           </form>
-          <div class="matrix-wrap"><table class="matrix" id="m-tokens"></table></div>
+          <div class="assignlist" id="m-tokens"></div>
         </section>
 
         <section class="card">
@@ -866,7 +866,7 @@
               <button class="btn ghost" type="button" data-cancel>Cancel</button></div>
             <p class="form-msg" role="status"></p>
           </form>
-          <div class="matrix-wrap"><table class="matrix" id="m-signing"></table></div>
+          <div class="assignlist" id="m-signing"></div>
         </section>
 
         <section class="card" id="google-card">
@@ -953,21 +953,23 @@
         </div>
         <div class="status" id="host-pills"></div>
       </header>
-      <div class="toolbar">
-        <div class="group">
-          <span class="group-label">Setup</span>
-          <button class="btn" type="button" data-host-cmd="update" title="Runs bin/update-host: git pull, then reinstalls and restarts what changed">Update from git</button>
-          <button class="btn ghost" type="button" data-host-cmd="restart-ui" title="sudo systemctl restart agent-sandboxes-ui">Restart UI</button>
-          <button class="btn ghost" type="button" data-host-cmd="restart-proxy" title="sudo systemctl restart agent-sandboxes-proxy (drops open sandbox connections)">Restart proxy</button>
-          <button class="btn ghost" type="button" data-host-cmd="status" title="systemctl status of the services">Service status</button>
-        </div>
-        <p class="hint host-hint">The buttons type a command into the shell below and run it. sudo asks for your password there.</p>
-      </div>
-      <div class="card" id="ca-card" hidden>
-        <div class="card-head"><h2>HTTPS certificate</h2>
-          <a class="btn" href="/ca.crt" download="agent-sandboxes-ca.crt">Download CA certificate</a></div>
-        <p class="hint">This UI, its workspace tabs (VS Code, browser, terminal) and the local Grafana use a certificate from this host's own CA. Add it to your browser's or system's trusted roots to stop the warnings — Firefox/LibreWolf have their own store, so import it there too. Before trusting it, check its SHA-256 fingerprint: <code id="ca-fp"></code></p>
-        <p class="hint warn-text" id="ca-new" hidden></p>
+      <div class="host-cards">
+        <section class="card">
+          <div class="card-head"><h2>Service controls</h2></div>
+          <div class="row">
+            <button class="btn" type="button" data-host-cmd="update" title="Runs bin/update-host: git pull, then reinstalls and restarts what changed">Update from git</button>
+            <button class="btn ghost" type="button" data-host-cmd="restart-ui" title="sudo systemctl restart agent-sandboxes-ui">Restart UI</button>
+            <button class="btn ghost" type="button" data-host-cmd="restart-proxy" title="sudo systemctl restart agent-sandboxes-proxy (drops open sandbox connections)">Restart proxy</button>
+            <button class="btn ghost" type="button" data-host-cmd="status" title="systemctl status of the services">Service status</button>
+          </div>
+          <p class="hint host-hint">The buttons type a command into the shell below and run it. sudo asks for your password there.</p>
+        </section>
+        <section class="card" id="ca-card" hidden>
+          <div class="card-head"><h2>HTTPS certificate</h2>
+            <a class="btn" href="/ca.crt" download="agent-sandboxes-ca.crt">Download CA certificate</a></div>
+          <p class="hint">This UI, its workspace tabs (VS Code, browser, terminal) and the local Grafana use a certificate from this host's own CA. Add it to your browser's or system's trusted roots to stop the warnings — Firefox/LibreWolf have their own store, so import it there too. Before trusting it, check its SHA-256 fingerprint: <code id="ca-fp"></code></p>
+          <p class="hint warn-text" id="ca-new" hidden></p>
+        </section>
       </div>
       <div class="host-term-wrap">
         <div id="host-term" class="term"></div>
@@ -1016,7 +1018,10 @@
             <h3>3. A workspace</h3>
             <p class="hint">Tick <em>Apple builds</em> on its Access tab and restart its agent.</p>
           </details>
-          <div class="card-head bh-remote-head"><h3>Macs on other networks</h3><span class="pill" id="bh-remote-state" hidden></span></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Macs on other networks</h2><span class="pill" id="bh-remote-state" hidden></span></div>
           <p class="hint">A Mac somewhere else (another home, an office) reaches the build host through the sharing relay's VPS: a second tunnel from this host carries the build host's ssh port to the VPS, and each Mac comes in through a jump account there that may open that one port and nothing else, with its own worker key. The VPS passes ssh along and never sees the code or the results. Nothing on this network or the Mac's opens a port.</p>
           <label class="check"><input type="checkbox" id="bh-remote"> Let Macs on other networks build, through the VPS</label>
           <p class="hint" id="bh-remote-why" hidden></p>
@@ -1026,7 +1031,10 @@
             <div class="bh-cmd"><code id="bh-cmd-remote"></code> <button class="btn" type="button" data-copy>Copy</button></div>
             <p class="hint"><strong>3.</strong> Add the key it prints under <em>Mac workers</em> below. The worker then shows a command with its VPS certificate: run that on the Mac. The certificate lasts 90 days and renews itself while the Mac is connected; a removed Mac's isn't renewed.</p>
           </div>
-          <h3>Mac workers</h3>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Mac workers</h2></div>
           <div class="keylist" id="bh-workers"></div>
           <form id="bh-add" class="b-form">
             <div class="row">
@@ -1035,8 +1043,8 @@
             </div>
             <div class="row"><button class="btn" type="submit">Add worker</button></div>
           </form>
-          <p class="form-msg" id="bh-msg" role="status"></p>
         </section>
+        <p class="form-msg" id="bh-msg" role="status"></p>
       </div>
       </div>
     </section>

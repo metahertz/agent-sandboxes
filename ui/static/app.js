@@ -2292,32 +2292,20 @@ function poolMsg(text, isErr = false) {
   $("#pool-msg").classList.toggle("err", isErr);
 }
 
-function renderMatrix(table, kind, items, describe) {
-  const wss = poolData.workspaces;
-  const head = el("tr", {}, el("th", { textContent: { ssh: "Key", tokens: "Token", signing: "Identity" }[kind] }),
-    ...wss.map((n) => el("th", { className: "ws-col", textContent: n, title: n })), el("th"));
+function renderMatrix(container, kind, items, describe) {
   const rows = items.map((it) => {
-    const tds = wss.map((n) => {
-      if (kind === "tokens" && it.service === "anthropic")      // chosen per workspace, not ticked
-        return el("td", { className: "ws-col" }, el("input", { type: "checkbox", checked: it.modelFor.includes(n), disabled: true,
-          title: `Claude's model in ${n}: set under that workspace's Access → Claude's model` }));
-      const cb = el("input", { type: "checkbox", checked: it.workspaces.includes(n), title: `${it.id} → ${n}` });
-      cb.addEventListener("change", async () => {
-        const want = wss.filter((x, i) => $$("input[type=checkbox]", cb.closest("tr"))[i].checked);
-        cb.disabled = true;
-        try {
-          await api("PUT", `pool/${kind}/${encodeURIComponent(it.id)}/workspaces`, { workspaces: want });
-          poolMsg(kind === "tokens" ? `${it.id}: restart the agent in ${n} to apply.` : `${it.id}: applied.`);
-        } catch (e) {
-          cb.checked = !cb.checked;
-          poolMsg(e.message, true);
-        }
-        cb.disabled = false;
-        refresh();
-      });
-      return el("td", { className: "ws-col" }, cb);
-    });
-    const actions = el("td", { className: "acts" });
+    const main = el("div", { className: "assign-main" },
+      el("strong", { textContent: it.id }),
+      el("div", { className: "assign-desc muted", textContent: describe(it) }));
+    if (kind === "signing") main.append(signingProfiles(it));
+    if (kind === "ssh" && it.policy === "weak")
+      main.append(el("div", { className: "policy-weak", textContent: `${it.keyLabel}: below the key policy. Edit → Generate a new key (RSA-4096), then update where it's registered.` }));
+
+    // The assignment control: a tag box of workspace names, except Claude's
+    // model token (anthropic), which is chosen per workspace elsewhere.
+    const assigned = (kind === "tokens" && it.service === "anthropic") ? modelForTags(it) : wsTagBox(it, kind);
+
+    const actions = el("div", { className: "assign-acts" });
     if (kind === "ssh" || kind === "tokens") {
       const edit = el("button", { className: "btn ghost", type: "button", textContent: "Edit" });
       edit.addEventListener("click", () => (kind === "ssh" ? editSsh(it) : editToken(it)));
@@ -2353,14 +2341,95 @@ function renderMatrix(table, kind, items, describe) {
       refresh();
     });
     actions.append(del);
-    const item = el("td", { className: "item" }, el("strong", { textContent: it.id }), el("div", { className: "muted", textContent: describe(it) }));
-    if (kind === "signing") item.append(signingProfiles(it));
-    if (kind === "ssh" && it.policy === "weak")
-      item.append(el("div", { className: "policy-weak", textContent: `${it.keyLabel}: below the key policy. Edit → Generate a new key (RSA-4096), then update where it's registered.` }));
-    return el("tr", {}, item, ...tds, actions);
+    return el("div", { className: "assign-row" }, main, el("div", { className: "assign-ws" }, assigned), actions);
   });
-  if (!items.length) rows.push(el("tr", {}, el("td", { className: "muted note", colSpan: wss.length + 2, textContent: "None yet." })));
-  table.replaceChildren(el("thead", {}, head), el("tbody", {}, ...rows));
+  if (!items.length) rows.push(el("div", { className: "muted note assign-empty", textContent: "None yet." }));
+  container.replaceChildren(...rows);
+}
+
+// Read-only tags for Claude's model token: set per workspace under Access.
+function modelForTags(it) {
+  const box = el("div", { className: "tagbox readonly" });
+  const chips = el("div", { className: "tagchips" });
+  if (it.modelFor.length) for (const n of it.modelFor) chips.append(el("span", { className: "tagchip", textContent: n }));
+  else chips.append(el("span", { className: "tag-none muted", textContent: "no workspaces" }));
+  box.append(el("div", { className: "tagfield" }, chips),
+    el("div", { className: "assign-hint muted", textContent: "Set per workspace under Access → Claude's model." }));
+  return box;
+}
+
+// An autosuggesting tag box: add/remove workspaces from the fixed set
+// (poolData.workspaces) that this key/token is assigned to; each change PUTs.
+function wsTagBox(it, kind) {
+  const box = el("div", { className: "tagbox" });
+  const chips = el("div", { className: "tagchips" });
+  const input = el("input", { className: "taginput", type: "text", autocomplete: "off", spellcheck: false });
+  input.ariaLabel = `Add a workspace to ${it.id}`;
+  const menu = el("div", { className: "tagmenu", hidden: true });
+  const field = el("div", { className: "tagfield" }, chips, input);
+  box.append(field, menu);
+  const selected = it.workspaces.slice();
+  let filtered = [], hi = -1, open = false;
+
+  const put = async (next) => {
+    input.disabled = true;
+    try {
+      await api("PUT", `pool/${kind}/${encodeURIComponent(it.id)}/workspaces`, { workspaces: next });
+      selected.splice(0, selected.length, ...next);
+      renderChips();
+      poolMsg(kind === "tokens" ? `${it.id}: restart the agent in the affected workspace(s) to apply.` : `${it.id}: applied.`);
+      refresh();
+    } catch (e) { poolMsg(e.message, true); }
+    input.disabled = false;
+  };
+  const add = (n) => { input.value = ""; closeMenu(); if (!selected.includes(n)) put([...selected, n]); else input.focus(); };
+  const remove = (n) => put(selected.filter((x) => x !== n));
+
+  function renderChips() {
+    chips.replaceChildren(...selected.map((n) => {
+      const x = el("button", { className: "tagchip-x", type: "button", textContent: "×", title: `Remove ${n}` });
+      x.ariaLabel = `Remove ${n}`;
+      x.addEventListener("click", (e) => { e.stopPropagation(); remove(n); });
+      return el("span", { className: "tagchip" }, n, x);
+    }));
+    input.placeholder = selected.length ? "" : "add a workspace…";
+  }
+  function compute() {
+    const q = input.value.trim().toLowerCase();
+    filtered = poolData.workspaces.filter((n) => !selected.includes(n) && n.toLowerCase().includes(q));
+    hi = filtered.length ? 0 : -1;
+  }
+  function paintHi() { [...menu.children].forEach((c, i) => c.classList.toggle("hi", i === hi)); }
+  function renderMenu() {
+    if (!filtered.length) {
+      const all = selected.length >= poolData.workspaces.length && poolData.workspaces.length;
+      menu.replaceChildren(el("div", { className: "tagmenu-empty muted", textContent: all ? "all workspaces added" : "no match" }));
+      return;
+    }
+    menu.replaceChildren(...filtered.map((n, i) => {
+      const o = el("div", { className: "tagopt" + (i === hi ? " hi" : ""), textContent: n });
+      o.addEventListener("mousedown", (e) => { e.preventDefault(); add(n); });
+      o.addEventListener("mousemove", () => { hi = i; paintHi(); });
+      return o;
+    }));
+  }
+  function openMenu() { open = true; compute(); renderMenu(); menu.hidden = false; }
+  function closeMenu() { open = false; menu.hidden = true; }
+
+  input.addEventListener("focus", openMenu);
+  input.addEventListener("input", openMenu);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); if (!open) return openMenu(); hi = Math.min(hi + 1, filtered.length - 1); paintHi(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); hi = Math.max(hi - 1, 0); paintHi(); }
+    else if (e.key === "Enter") { e.preventDefault(); if (open && hi >= 0 && filtered[hi]) add(filtered[hi]); }
+    else if (e.key === "Escape") { if (open) { e.stopPropagation(); closeMenu(); } }
+    else if (e.key === "Backspace" && !input.value && selected.length) { e.preventDefault(); remove(selected[selected.length - 1]); }
+  });
+  input.addEventListener("blur", () => setTimeout(closeMenu, 150));
+  field.addEventListener("mousedown", (e) => { if (e.target === field || e.target === chips) { e.preventDefault(); input.focus(); } });
+
+  renderChips();
+  return box;
 }
 
 const fileB64 = async (file) => {
